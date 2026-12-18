@@ -9,6 +9,28 @@ import { fileURLToPath } from 'url';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
+// Load local .env file if present (without overriding existing process.env values)
+function loadEnvFile(envPath) {
+  if (!fs.existsSync(envPath)) return;
+  const lines = fs.readFileSync(envPath, 'utf8').split(/\r?\n/);
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith('#')) continue;
+    const eqIndex = line.indexOf('=');
+    if (eqIndex === -1) continue;
+    const key = line.slice(0, eqIndex).trim();
+    let value = line.slice(eqIndex + 1).trim();
+    if ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith("'") && value.endsWith("'"))) {
+      value = value.slice(1, -1);
+    }
+    if (key && process.env[key] === undefined) {
+      process.env[key] = value;
+    }
+  }
+}
+
+loadEnvFile(path.join(__dirname, '.env'));
+
 // Detect platform
 const isMac = process.platform === 'darwin';
 const isWindows = process.platform === 'win32';
@@ -32,12 +54,23 @@ const possiblePaths = isMac
       'C:\\Program Files\\Adobe\\Adobe After Effects 2021'
     ];
 
-// Find valid After Effects installation
+// Find valid After Effects installation (prefer AE_INSTALL_DIR env var if set)
 let afterEffectsPath = null;
-for (const testPath of possiblePaths) {
-  if (fs.existsSync(testPath)) {
-    afterEffectsPath = testPath;
-    break;
+const envPath = process.env.AE_INSTALL_DIR || process.env.AFTER_EFFECTS_PATH;
+if (envPath) {
+  if (fs.existsSync(envPath)) {
+    afterEffectsPath = envPath;
+    console.log(`Using After Effects directory from environment: ${afterEffectsPath}`);
+  } else {
+    console.error(`Error: AE_INSTALL_DIR path does not exist: ${envPath}`);
+    process.exit(1);
+  }
+} else {
+  for (const testPath of possiblePaths) {
+    if (fs.existsSync(testPath)) {
+      afterEffectsPath = testPath;
+      break;
+    }
   }
 }
 
@@ -78,6 +111,13 @@ if (!fs.existsSync(destinationFolder)) {
   }
 }
 
+// Warn if src script is newer than build script
+const srcScript = path.join(__dirname, 'src', 'scripts', 'mcp-bridge-auto.jsx');
+if (fs.existsSync(srcScript) && fs.statSync(srcScript).mtimeMs > fs.statSync(sourceScript).mtimeMs) {
+  console.warn('Warning: src/scripts/mcp-bridge-auto.jsx is newer than build/scripts/mcp-bridge-auto.jsx.');
+  console.warn('Run "npm run build" first if you want your latest source edits installed.');
+}
+
 // Copy the script
 try {
   console.log(`Installing bridge script to ${destinationScript}...`);
@@ -91,11 +131,17 @@ try {
       execSync(`sudo cp "${sourceScript}" "${destinationScript}"`, { stdio: 'inherit' });
     }
   } else {
-    // Try to use PowerShell with elevated privileges on Windows
-    const command = `
-      Start-Process PowerShell -Verb RunAs -ArgumentList "-Command Copy-Item -Path '${sourceScript.replace(/\\/g, '\\\\')}' -Destination '${destinationScript.replace(/\\/g, '\\\\')}' -Force"
-    `;
-    execSync(`powershell -Command "${command}"`, { stdio: 'inherit' });
+    // On Windows, try direct copy first (avoids UAC if the folder is writable)
+    try {
+      fs.copyFileSync(sourceScript, destinationScript);
+    } catch {
+      // Fall back to elevated PowerShell using -EncodedCommand so spaces and (x86) never break quoting
+      const psCopy = `Copy-Item -LiteralPath '${sourceScript.replace(/'/g, "''")}' -Destination '${destinationScript.replace(/'/g, "''")}' -Force`;
+      const encoded = Buffer.from(psCopy, 'utf16le').toString('base64');
+      const elevateScript = `$p = Start-Process PowerShell -Verb RunAs -Wait -PassThru -ArgumentList '-NoProfile','-EncodedCommand','${encoded}'; exit $p.ExitCode`;
+      const encodedElevate = Buffer.from(elevateScript, 'utf16le').toString('base64');
+      execSync(`powershell -NoProfile -EncodedCommand ${encodedElevate}`, { stdio: 'inherit' });
+    }
   }
 
   console.log('Bridge script installed successfully!');

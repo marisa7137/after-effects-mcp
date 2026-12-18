@@ -319,47 +319,68 @@ function setLayerMask(args) {
         }
         if (!layer) { throw new Error("Layer not found: " + (layerName || "index " + layerIndex)); }
 
-        // Build the mask shape
-        var shapePoints = [];
-        if (maskRect) {
+        // Build the mask shape (supports maskRect, maskEllipse, or custom Bezier maskPath)
+        var myShape = new Shape();
+        var maskEllipse = args.maskEllipse; // optional: { center: [cx, cy], radius?: r, radiusX?: rx, radiusY?: ry }
+        if (maskEllipse) {
+            var cx = (maskEllipse.center && maskEllipse.center.length >= 2) ? parseFloat(maskEllipse.center[0]) : comp.width / 2;
+            var cy = (maskEllipse.center && maskEllipse.center.length >= 2) ? parseFloat(maskEllipse.center[1]) : comp.height / 2;
+            var rx = (maskEllipse.radiusX !== undefined) ? parseFloat(maskEllipse.radiusX) : (maskEllipse.radius !== undefined ? parseFloat(maskEllipse.radius) : comp.width / 4);
+            var ry = (maskEllipse.radiusY !== undefined) ? parseFloat(maskEllipse.radiusY) : (maskEllipse.radius !== undefined ? parseFloat(maskEllipse.radius) : rx);
+            var kx = 0.55228475 * rx;
+            var ky = 0.55228475 * ry;
+            myShape.vertices = [[cx, cy - ry], [cx + rx, cy], [cx, cy + ry], [cx - rx, cy]];
+            myShape.inTangents = [[-kx, 0], [0, -ky], [kx, 0], [0, ky]];
+            myShape.outTangents = [[kx, 0], [0, ky], [-kx, 0], [0, -ky]];
+            myShape.closed = true;
+        } else if (maskRect) {
             // Rectangle shorthand
             var t = maskRect.top || 0;
             var l = maskRect.left || 0;
             var w = maskRect.width || comp.width;
             var h = maskRect.height || comp.height;
-            shapePoints = [[l, t], [l + w, t], [l + w, t + h], [l, t + h]];
-        } else if (maskPath && maskPath.length >= 3) {
-            shapePoints = maskPath;
+            myShape.vertices = [[l, t], [l + w, t], [l + w, t + h], [l, t + h]];
+            myShape.closed = true;
+        } else if (maskPath && maskPath.length >= 2) {
+            var vertices = [];
+            for (var p = 0; p < maskPath.length; p++) {
+                vertices.push(maskPath[p]);
+            }
+            myShape.vertices = vertices;
+            if (args.inTangents && args.inTangents.length === vertices.length) {
+                myShape.inTangents = args.inTangents;
+            }
+            if (args.outTangents && args.outTangents.length === vertices.length) {
+                myShape.outTangents = args.outTangents;
+            }
+            myShape.closed = (args.closed !== undefined) ? !!args.closed : true;
         } else {
-            throw new Error("Must provide either maskRect or maskPath with at least 3 points");
+            throw new Error("Must provide maskRect, maskEllipse, or maskPath with at least 2 points");
         }
-
-        // Create the shape object
-        var myShape = new Shape();
-        var vertices = [];
-        for (var p = 0; p < shapePoints.length; p++) {
-            vertices.push(shapePoints[p]);
-        }
-        myShape.vertices = vertices;
-        myShape.closed = true;
 
         var changed = [];
         var mask;
+        var masksGroup = layer.property("ADBE Mask Parade");
 
         if (maskIndex !== undefined && maskIndex !== null) {
             // Modify existing mask
-            if (maskIndex > 0 && maskIndex <= layer.property("Masks").numProperties) {
-                mask = layer.property("Masks").property(maskIndex);
+            if (maskIndex > 0 && maskIndex <= masksGroup.numProperties) {
+                mask = masksGroup.property(maskIndex);
             } else {
                 throw new Error("Mask index out of bounds: " + maskIndex);
             }
-            mask.property("Mask Path").setValue(myShape);
+            mask.property("ADBE Mask Shape").setValue(myShape);
             changed.push("maskPath");
         } else {
             // Create new mask
-            mask = layer.property("Masks").addProperty("Mask");
-            mask.property("Mask Path").setValue(myShape);
+            mask = masksGroup.addProperty("ADBE Mask Atom");
+            mask.property("ADBE Mask Shape").setValue(myShape);
             changed.push("newMask");
+        }
+
+        if (args.inverted !== undefined && args.inverted !== null) {
+            mask.inverted = !!args.inverted;
+            changed.push("inverted");
         }
 
         // Set mask mode
@@ -1281,6 +1302,25 @@ if (typeof JSON.stringify !== "function") {
     })();
 }
 
+// ES3 polyfill for Date.prototype.toISOString (missing in AE ExtendScript)
+if (typeof Date.prototype.toISOString !== "function") {
+    Date.prototype.toISOString = function () {
+        function pad(n) { return n < 10 ? "0" + n : String(n); }
+        function padMs(n) {
+            if (n < 10) return "00" + n;
+            if (n < 100) return "0" + n;
+            return String(n);
+        }
+        return this.getUTCFullYear() + "-" +
+            pad(this.getUTCMonth() + 1) + "-" +
+            pad(this.getUTCDate()) + "T" +
+            pad(this.getUTCHours()) + ":" +
+            pad(this.getUTCMinutes()) + ":" +
+            pad(this.getUTCSeconds()) + "." +
+            padMs(this.getUTCMilliseconds()) + "Z";
+    };
+}
+
 // Detect AE version (AE 2025 = version 25.x, AE 2026 = version 26.x)
 var aeVersion = parseFloat(app.version);
 var isAE2025OrLater = aeVersion >= 25.0;
@@ -1317,24 +1357,1232 @@ autoRunCheckbox.value = true;
 var checkInterval = 2000;
 var isChecking = false;
 
-// Command file path - use Documents folder for reliable access
-function getCommandFilePath() {
+// Bridge folder path - use Documents folder for reliable access
+function getBridgeFolderPath() {
     var userFolder = Folder.myDocuments;
     var bridgeFolder = new Folder(userFolder.fsName + "/ae-mcp-bridge");
     if (!bridgeFolder.exists) {
         bridgeFolder.create();
     }
-    return bridgeFolder.fsName + "/ae_command.json";
+    return bridgeFolder.fsName;
+}
+
+// Command file path - use Documents folder for reliable access
+function getCommandFilePath() {
+    return getBridgeFolderPath() + "/ae_command.json";
 }
 
 // Result file path - use Documents folder for reliable access
 function getResultFilePath() {
-    var userFolder = Folder.myDocuments;
-    var bridgeFolder = new Folder(userFolder.fsName + "/ae-mcp-bridge");
-    if (!bridgeFolder.exists) {
-        bridgeFolder.create();
+    return getBridgeFolderPath() + "/ae_mcp_result.json";
+}
+
+// Helper: resolve composition by compIndex, compName, or activeItem
+function resolveComposition(args) {
+    var comp = null;
+    if (args && args.compIndex !== undefined && args.compIndex !== null) {
+        var idxItem = app.project.item(args.compIndex);
+        if (idxItem && idxItem instanceof CompItem) {
+            comp = idxItem;
+        } else {
+            throw new Error("Composition not found at index " + args.compIndex);
+        }
+    } else if (args && args.compName) {
+        for (var i = 1; i <= app.project.numItems; i++) {
+            var item = app.project.item(i);
+            if (item instanceof CompItem && item.name === args.compName) {
+                comp = item;
+                break;
+            }
+        }
+        if (!comp) {
+            throw new Error("No composition found with name '" + args.compName + "'");
+        }
+    } else if (app.project.activeItem instanceof CompItem) {
+        comp = app.project.activeItem;
+    } else {
+        throw new Error("No active composition and no compIndex/compName provided");
     }
-    return bridgeFolder.fsName + "/ae_mcp_result.json";
+    return comp;
+}
+
+// Helper: human-readable PropertyValueType name
+function getPropertyValueTypeName(valType) {
+    if (valType === PropertyValueType.NO_VALUE) return "NO_VALUE";
+    if (valType === PropertyValueType.ThreeD_SPATIAL) return "ThreeD_SPATIAL";
+    if (valType === PropertyValueType.ThreeD) return "ThreeD";
+    if (valType === PropertyValueType.TwoD_SPATIAL) return "TwoD_SPATIAL";
+    if (valType === PropertyValueType.TwoD) return "TwoD";
+    if (valType === PropertyValueType.OneD) return "OneD";
+    if (valType === PropertyValueType.COLOR) return "COLOR";
+    if (valType === PropertyValueType.CUSTOM_VALUE) return "CUSTOM_VALUE";
+    if (valType === PropertyValueType.MARKER) return "MARKER";
+    if (valType === PropertyValueType.LAYER_INDEX) return "LAYER_INDEX";
+    if (valType === PropertyValueType.MASK_INDEX) return "MASK_INDEX";
+    if (valType === PropertyValueType.SHAPE) return "SHAPE";
+    if (valType === PropertyValueType.TEXT_DOCUMENT) return "TEXT_DOCUMENT";
+    return "UNKNOWN(" + String(valType) + ")";
+}
+
+// Helper: serialize a property value safely for JSON
+function serializePropValue(val, valType) {
+    if (val === undefined || val === null) return null;
+    if (valType === PropertyValueType.SHAPE) {
+        return {
+            vertices: val.vertices,
+            closed: val.closed
+        };
+    }
+    if (valType === PropertyValueType.TEXT_DOCUMENT) {
+        return {
+            text: val.text,
+            font: val.font,
+            fontSize: val.fontSize
+        };
+    }
+    if (valType === PropertyValueType.MARKER) {
+        return {
+            comment: val.comment,
+            duration: val.duration
+        };
+    }
+    return val;
+}
+
+// Helper: recursively collect parameters from an effect group
+function collectEffectParameters(group, groupPrefix, opts, outList, state) {
+    for (var j = 1; j <= group.numProperties; j++) {
+        if (opts.maxParameters > 0 && outList.length >= opts.maxParameters) {
+            state.truncated = true;
+            return;
+        }
+
+        var prop = group.property(j);
+
+        // Skip internal Compositing Options unless explicitly requested
+        if (prop.matchName === "ADBE Effect Built In Params" && !opts.includeCompositingOptions) {
+            continue;
+        }
+
+        if (prop.propertyType === PropertyType.INDEXED_GROUP || prop.propertyType === PropertyType.NAMED_GROUP) {
+            var nextPrefix = groupPrefix ? (groupPrefix + " > " + prop.name) : prop.name;
+            collectEffectParameters(prop, nextPrefix, opts, outList, state);
+            continue;
+        }
+
+        // Fast-path name/matchName filter BEFORE querying propertyValueType or value
+        if (opts.nameFilterLower) {
+            var pNameLower = String(prop.name).toLowerCase();
+            var pMatchLower = String(prop.matchName).toLowerCase();
+            if (pNameLower.indexOf(opts.nameFilterLower) === -1 && pMatchLower.indexOf(opts.nameFilterLower) === -1) {
+                continue;
+            }
+        }
+
+        var valType = prop.propertyValueType;
+        if (valType === PropertyValueType.NO_VALUE && !opts.includeNoValue) {
+            continue;
+        }
+
+        if (opts.onlyModified && !prop.isModified) {
+            continue;
+        }
+
+        var paramInfo = {
+            name: prop.name,
+            matchName: prop.matchName,
+            propertyIndex: prop.propertyIndex,
+            valueType: getPropertyValueTypeName(valType),
+            isModified: prop.isModified,
+            numKeys: prop.numKeys
+        };
+
+        if (groupPrefix) {
+            paramInfo.group = groupPrefix;
+        }
+
+        if (prop.expressionEnabled) {
+            paramInfo.expression = prop.expression;
+        }
+
+        if (valType === PropertyValueType.CUSTOM_VALUE) {
+            paramInfo.value = "[CUSTOM_VALUE - not readable via ExtendScript]";
+        } else if (valType === PropertyValueType.NO_VALUE) {
+            paramInfo.value = null;
+        } else if (!opts.skipValues) {
+            try {
+                var rawVal = (opts.timeInSeconds !== undefined && opts.timeInSeconds !== null)
+                    ? prop.valueAtTime(opts.timeInSeconds, false)
+                    : prop.value;
+                paramInfo.value = serializePropValue(rawVal, valType);
+            } catch (valErr) {
+                paramInfo.value = "[Unreadable: " + valErr.toString() + "]";
+            }
+
+            if (opts.includeKeyframes && prop.numKeys > 0) {
+                var maxKeys = 50;
+                var keyCount = Math.min(prop.numKeys, maxKeys);
+                var keyframes = [];
+                for (var k = 1; k <= keyCount; k++) {
+                    try {
+                        keyframes.push({
+                            time: prop.keyTime(k),
+                            value: serializePropValue(prop.keyValue(k), valType)
+                        });
+                    } catch (kErr) {
+                        keyframes.push({
+                            time: prop.keyTime(k),
+                            value: "[Unreadable: " + kErr.toString() + "]"
+                        });
+                    }
+                }
+                paramInfo.keyframes = keyframes;
+                if (prop.numKeys > maxKeys) {
+                    paramInfo.keyframesTruncated = true;
+                }
+            }
+        }
+
+        outList.push(paramInfo);
+    }
+}
+
+// --- getLayerEffects: inspect applied effects and their parameters on a layer ---
+function getLayerEffects(args) {
+    try {
+        args = args || {};
+        var comp = resolveComposition(args);
+
+        var layer = null;
+        if (args.layerIndex !== undefined && args.layerIndex !== null) {
+            if (args.layerIndex > 0 && args.layerIndex <= comp.numLayers) {
+                layer = comp.layer(args.layerIndex);
+            } else {
+                throw new Error("Layer index out of bounds: " + args.layerIndex);
+            }
+        } else if (args.layerName) {
+            for (var i = 1; i <= comp.numLayers; i++) {
+                if (comp.layer(i).name === args.layerName) {
+                    layer = comp.layer(i);
+                    break;
+                }
+            }
+            if (!layer) {
+                throw new Error("Layer not found: " + args.layerName);
+            }
+        } else if (comp.selectedLayers && comp.selectedLayers.length > 0) {
+            layer = comp.selectedLayers[0];
+        } else {
+            throw new Error("No layerIndex/layerName provided and no layer is selected in '" + comp.name + "'");
+        }
+
+        var effectsGroup = layer.property("ADBE Effect Parade");
+        var effectsList = [];
+
+        var opts = {
+            timeInSeconds: args.timeInSeconds,
+            onlyModified: !!args.onlyModified,
+            includeKeyframes: (args.includeKeyframes === undefined) ? true : !!args.includeKeyframes,
+            includeNoValue: !!args.includeNoValue,
+            includeCompositingOptions: !!args.includeCompositingOptions,
+            nameFilterLower: args.nameFilter ? String(args.nameFilter).toLowerCase() : "",
+            maxParameters: (args.maxParameters !== undefined && args.maxParameters !== null) ? parseInt(args.maxParameters, 10) : 200,
+            skipValues: !!args.skipValues
+        };
+
+        if (effectsGroup && effectsGroup.numProperties > 0) {
+            var startIdx = 1;
+            var endIdx = effectsGroup.numProperties;
+            if (args.effectIndex !== undefined && args.effectIndex !== null) {
+                startIdx = parseInt(args.effectIndex, 10);
+                endIdx = startIdx;
+                if (startIdx < 1 || startIdx > effectsGroup.numProperties) {
+                    throw new Error("Effect index out of bounds: " + startIdx);
+                }
+            }
+
+            for (var e = startIdx; e <= endIdx; e++) {
+                var fx = effectsGroup.property(e);
+                var params = [];
+                var state = { truncated: false };
+                collectEffectParameters(fx, "", opts, params, state);
+                var fxEntry = {
+                    index: e,
+                    name: fx.name,
+                    matchName: fx.matchName,
+                    enabled: fx.enabled,
+                    totalRawProperties: fx.numProperties,
+                    parameterCount: params.length,
+                    parameters: params
+                };
+                if (state.truncated) {
+                    fxEntry.parametersTruncated = true;
+                }
+                effectsList.push(fxEntry);
+            }
+        }
+
+        return JSON.stringify({
+            status: "success",
+            composition: {
+                name: comp.name,
+                time: comp.time
+            },
+            layer: {
+                index: layer.index,
+                name: layer.name,
+                supportsEffects: !!effectsGroup
+            },
+            effectCount: effectsGroup ? effectsGroup.numProperties : 0,
+            effects: effectsList
+        }, null, 2);
+    } catch (error) {
+        return JSON.stringify({ status: "error", message: error.toString() }, null, 2);
+    }
+}
+
+// --- createNullObject: create a null object layer in a composition ---
+function createNullObject(args) {
+    try {
+        args = args || {};
+        var comp = resolveComposition(args);
+        var duration = (args.duration !== undefined && args.duration !== null) ? parseFloat(args.duration) : comp.duration;
+        var nullLayer = comp.layers.addNull(duration);
+        if (args.name) {
+            nullLayer.name = args.name;
+        }
+        if (args.threeDLayer !== undefined && args.threeDLayer !== null) {
+            nullLayer.threeDLayer = !!args.threeDLayer;
+        }
+        if (args.position !== undefined && args.position !== null) {
+            nullLayer.property("Position").setValue(args.position);
+        }
+        if (args.startTime !== undefined && args.startTime !== null) {
+            nullLayer.startTime = parseFloat(args.startTime);
+        }
+        return JSON.stringify({
+            status: "success",
+            message: "Null object created successfully",
+            layer: {
+                name: nullLayer.name,
+                index: nullLayer.index,
+                threeDLayer: nullLayer.threeDLayer,
+                position: nullLayer.property("Position").value,
+                inPoint: nullLayer.inPoint,
+                outPoint: nullLayer.outPoint
+            }
+        }, null, 2);
+    } catch (error) {
+        return JSON.stringify({ status: "error", message: error.toString() }, null, 2);
+    }
+}
+
+// Helper: find a parameter inside an effect by propertyIndex (number), matchName, or display name
+function findEffectParameter(fx, key) {
+    if (typeof key === "number" || /^\d+$/.test(String(key))) {
+        var idx = parseInt(key, 10);
+        if (idx >= 1 && idx <= fx.numProperties) {
+            return fx.property(idx);
+        }
+    }
+    try {
+        var direct = fx.property(key);
+        if (direct) return direct;
+    } catch (e) {}
+
+    var keyStr = String(key);
+    for (var i = 1; i <= fx.numProperties; i++) {
+        var p = fx.property(i);
+        if (p.matchName === keyStr || p.name === keyStr) {
+            return p;
+        }
+    }
+    return null;
+}
+
+// --- setEffectProperties: modify values and/or expressions on an existing effect ---
+function setEffectProperties(args) {
+    try {
+        args = args || {};
+        var comp = resolveComposition(args);
+
+        var layer = null;
+        if (args.layerIndex !== undefined && args.layerIndex !== null) {
+            layer = comp.layer(args.layerIndex);
+        } else if (args.layerName) {
+            for (var i = 1; i <= comp.numLayers; i++) {
+                if (comp.layer(i).name === args.layerName) { layer = comp.layer(i); break; }
+            }
+        }
+        if (!layer) {
+            throw new Error("Layer not found: " + (args.layerName || ("index " + args.layerIndex)));
+        }
+
+        var effectsGroup = layer.property("ADBE Effect Parade");
+        if (!effectsGroup || effectsGroup.numProperties === 0) {
+            throw new Error("No effects found on layer '" + layer.name + "'");
+        }
+
+        var fx = null;
+        if (args.effectIndex !== undefined && args.effectIndex !== null) {
+            fx = effectsGroup.property(parseInt(args.effectIndex, 10));
+        } else if (args.effectName) {
+            fx = effectsGroup.property(args.effectName);
+        } else {
+            fx = effectsGroup.property(1);
+        }
+        if (!fx) {
+            throw new Error("Effect not found on layer '" + layer.name + "'");
+        }
+
+        var updated = [];
+        var errors = [];
+
+        if (args.enabled !== undefined && args.enabled !== null) {
+            fx.enabled = !!args.enabled;
+            updated.push({ parameter: "enabled", value: fx.enabled });
+        }
+
+        if (args.properties) {
+            for (var key in args.properties) {
+                if (!args.properties.hasOwnProperty(key)) continue;
+                var val = args.properties[key];
+                var prop = findEffectParameter(fx, key);
+                if (!prop) {
+                    errors.push({ parameter: key, error: "Parameter not found" });
+                    continue;
+                }
+                try {
+                    prop.setValue(val);
+                    updated.push({ parameter: prop.name, propertyIndex: prop.propertyIndex, matchName: prop.matchName, value: prop.value });
+                } catch (setErr) {
+                    errors.push({ parameter: key, resolvedName: prop.name, error: setErr.toString() });
+                }
+            }
+        }
+
+        if (args.expressions) {
+            for (var eKey in args.expressions) {
+                if (!args.expressions.hasOwnProperty(eKey)) continue;
+                var exprStr = args.expressions[eKey];
+                var eProp = findEffectParameter(fx, eKey);
+                if (!eProp) {
+                    errors.push({ parameter: eKey, error: "Parameter not found for expression" });
+                    continue;
+                }
+                try {
+                    eProp.expression = exprStr;
+                    updated.push({ parameter: eProp.name, propertyIndex: eProp.propertyIndex, matchName: eProp.matchName, expression: exprStr });
+                } catch (exprErr) {
+                    errors.push({ parameter: eKey, resolvedName: eProp.name, error: exprErr.toString() });
+                }
+            }
+        }
+
+        return JSON.stringify({
+            status: errors.length > 0 && updated.length === 0 ? "error" : "success",
+            layer: { name: layer.name, index: layer.index },
+            effect: { name: fx.name, matchName: fx.matchName, index: fx.propertyIndex },
+            updated: updated,
+            errors: errors
+        }, null, 2);
+    } catch (error) {
+        return JSON.stringify({ status: "error", message: error.toString() }, null, 2);
+    }
+}
+
+// --- removeEffect: remove an effect from a layer ---
+function removeEffect(args) {
+    try {
+        args = args || {};
+        var comp = resolveComposition(args);
+        var layer = args.layerIndex ? comp.layer(args.layerIndex) : null;
+        if (!layer && args.layerName) {
+            for (var i = 1; i <= comp.numLayers; i++) {
+                if (comp.layer(i).name === args.layerName) { layer = comp.layer(i); break; }
+            }
+        }
+        if (!layer) throw new Error("Layer not found");
+        var effectsGroup = layer.property("ADBE Effect Parade");
+        var fx = args.effectIndex ? effectsGroup.property(parseInt(args.effectIndex, 10)) : effectsGroup.property(args.effectName);
+        if (!fx) throw new Error("Effect not found");
+        var removedName = fx.name;
+        fx.remove();
+        return JSON.stringify({ status: "success", removedEffect: removedName, layer: layer.name }, null, 2);
+    } catch (error) {
+        return JSON.stringify({ status: "error", message: error.toString() }, null, 2);
+    }
+}
+
+// Helper: resolve a layer by layerIndex, layerName, or selected layer
+function resolveLayer(comp, args) {
+    var layer = null;
+    if (args.layerIndex !== undefined && args.layerIndex !== null) {
+        if (args.layerIndex > 0 && args.layerIndex <= comp.numLayers) {
+            layer = comp.layer(args.layerIndex);
+        } else {
+            throw new Error("Layer index out of bounds: " + args.layerIndex);
+        }
+    } else if (args.layerName) {
+        for (var i = 1; i <= comp.numLayers; i++) {
+            if (comp.layer(i).name === args.layerName) {
+                layer = comp.layer(i);
+                break;
+            }
+        }
+        if (!layer) {
+            throw new Error("Layer not found: " + args.layerName);
+        }
+    } else if (comp.selectedLayers && comp.selectedLayers.length > 0) {
+        layer = comp.selectedLayers[0];
+    } else {
+        throw new Error("No layerIndex/layerName provided and no layer is selected in '" + comp.name + "'");
+    }
+    return layer;
+}
+
+// Helper: resolve any property on a layer via propertyPath, effect + propertyName, or common groups
+function resolveLayerProperty(layer, args) {
+    // 1. Explicit arbitrary path from layer root (array of names, matchNames, or 1-based indices)
+    if (args.propertyPath && args.propertyPath.length > 0) {
+        var current = layer;
+        for (var i = 0; i < args.propertyPath.length; i++) {
+            var seg = args.propertyPath[i];
+            var next = null;
+            if (typeof seg === "number" || /^\d+$/.test(String(seg))) {
+                next = current.property(parseInt(seg, 10));
+            } else {
+                try { next = current.property(seg); } catch (e1) {}
+                if (!next && current.numProperties) {
+                    for (var c = 1; c <= current.numProperties; c++) {
+                        var child = current.property(c);
+                        if (child.matchName === seg || child.name === seg) {
+                            next = child;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (!next) {
+                throw new Error("Property segment '" + seg + "' not found at step " + i + " of propertyPath");
+            }
+            current = next;
+        }
+        return current;
+    }
+
+    // 2. Effect-targeted lookup (effectIndex or effectName + propertyName)
+    if (args.effectIndex !== undefined || args.effectName) {
+        var fxGroup = layer.property("ADBE Effect Parade");
+        if (!fxGroup || fxGroup.numProperties === 0) {
+            throw new Error("No effects found on layer '" + layer.name + "'");
+        }
+        var fx = (args.effectIndex !== undefined && args.effectIndex !== null)
+            ? fxGroup.property(parseInt(args.effectIndex, 10))
+            : fxGroup.property(args.effectName);
+        if (!fx) {
+            throw new Error("Effect not found: " + (args.effectName || ("index " + args.effectIndex)));
+        }
+        var fxProp = findEffectParameter(fx, args.propertyName);
+        if (!fxProp) {
+            throw new Error("Effect parameter '" + args.propertyName + "' not found in '" + fx.name + "'");
+        }
+        return fxProp;
+    }
+
+    // 3. Direct / Transform / common property groups lookup by propertyName
+    var propName = args.propertyName;
+    if (!propName) {
+        throw new Error("Must provide propertyPath or propertyName");
+    }
+
+    var groupsToTry = [
+        "ADBE Transform Group",
+        "ADBE Camera Options Group",
+        "ADBE Light Options Group",
+        "ADBE Text Properties",
+        "ADBE Audio Group",
+        "ADBE Material Options Group"
+    ];
+
+    for (var g = 0; g < groupsToTry.length; g++) {
+        try {
+            var grp = layer.property(groupsToTry[g]);
+            if (grp) {
+                var p = grp.property(propName);
+                if (p) return p;
+            }
+        } catch (e2) {}
+    }
+
+    try {
+        var direct = layer.property(propName);
+        if (direct) return direct;
+    } catch (e3) {}
+
+    // Fallback: search inside effects
+    var effects = layer.property("ADBE Effect Parade");
+    if (effects) {
+        for (var ei = 1; ei <= effects.numProperties; ei++) {
+            var found = findEffectParameter(effects.property(ei), propName);
+            if (found) return found;
+        }
+    }
+
+    throw new Error("Property '" + propName + "' not found on layer '" + layer.name + "'");
+}
+
+function interpolationTypeToString(t) {
+    if (t === KeyframeInterpolationType.LINEAR) return "linear";
+    if (t === KeyframeInterpolationType.BEZIER) return "bezier";
+    if (t === KeyframeInterpolationType.HOLD) return "hold";
+    return String(t);
+}
+
+function parseInterpolationType(str) {
+    if (!str) return null;
+    var s = String(str).toLowerCase();
+    if (s === "linear") return KeyframeInterpolationType.LINEAR;
+    if (s === "bezier") return KeyframeInterpolationType.BEZIER;
+    if (s === "hold") return KeyframeInterpolationType.HOLD;
+    throw new Error("Invalid interpolation type '" + str + "'. Use 'linear', 'bezier', or 'hold'.");
+}
+
+function clampInfluence(val) {
+    var n = parseFloat(val);
+    if (isNaN(n)) return 33.33;
+    if (n < 0.1) return 0.1;
+    if (n > 100) return 100;
+    return n;
+}
+
+function buildEaseArray(easeSpec, dimCount, fallbackEaseArray) {
+    var out = [];
+    if (easeSpec instanceof Array) {
+        for (var i = 0; i < dimCount; i++) {
+            var item = easeSpec[Math.min(i, easeSpec.length - 1)];
+            var spd = (item && item.speed !== undefined && item.speed !== null) ? parseFloat(item.speed) : fallbackEaseArray[i].speed;
+            var inf = (item && item.influence !== undefined && item.influence !== null) ? clampInfluence(item.influence) : fallbackEaseArray[i].influence;
+            out.push(new KeyframeEase(spd, inf));
+        }
+    } else if (easeSpec && typeof easeSpec === "object") {
+        for (var j = 0; j < dimCount; j++) {
+            var s = (easeSpec.speed !== undefined && easeSpec.speed !== null) ? parseFloat(easeSpec.speed) : fallbackEaseArray[j].speed;
+            var infl = (easeSpec.influence !== undefined && easeSpec.influence !== null) ? clampInfluence(easeSpec.influence) : fallbackEaseArray[j].influence;
+            out.push(new KeyframeEase(s, infl));
+        }
+    } else {
+        return fallbackEaseArray;
+    }
+    return out;
+}
+
+function isSpatialProperty(prop) {
+    var vt = prop.propertyValueType;
+    return vt === PropertyValueType.TwoD_SPATIAL || vt === PropertyValueType.ThreeD_SPATIAL;
+}
+
+function readKeyframeCurveInfo(prop, k) {
+    var inEaseRaw = prop.keyInTemporalEase(k);
+    var outEaseRaw = prop.keyOutTemporalEase(k);
+    var inEase = [];
+    var outEase = [];
+    for (var i = 0; i < inEaseRaw.length; i++) {
+        inEase.push({ speed: inEaseRaw[i].speed, influence: inEaseRaw[i].influence });
+    }
+    for (var j = 0; j < outEaseRaw.length; j++) {
+        outEase.push({ speed: outEaseRaw[j].speed, influence: outEaseRaw[j].influence });
+    }
+
+    var info = {
+        keyIndex: k,
+        time: prop.keyTime(k),
+        value: serializePropValue(prop.keyValue(k), prop.propertyValueType),
+        inType: interpolationTypeToString(prop.keyInInterpolationType(k)),
+        outType: interpolationTypeToString(prop.keyOutInterpolationType(k)),
+        inEase: inEase,
+        outEase: outEase,
+        temporalAutoBezier: prop.keyTemporalAutoBezier(k),
+        temporalContinuous: prop.keyTemporalContinuous(k)
+    };
+
+    if (isSpatialProperty(prop)) {
+        info.inSpatialTangent = prop.keyInSpatialTangent(k);
+        info.outSpatialTangent = prop.keyOutSpatialTangent(k);
+        info.spatialAutoBezier = prop.keySpatialAutoBezier(k);
+        info.spatialContinuous = prop.keySpatialContinuous(k);
+        info.roving = prop.keyRoving(k);
+    }
+
+    return info;
+}
+
+// Helper: apply a CSS/Flow-style cubic-bezier [x1, y1, x2, y2] to segment from keyIndex k to k+1
+function applyCubicBezierSegment(prop, k, bezier) {
+    if (k < 1 || k >= prop.numKeys) {
+        throw new Error("cubicBezier requires keyIndex k with a following keyframe k+1 (got k=" + k + ", numKeys=" + prop.numKeys + ")");
+    }
+    if (!(bezier instanceof Array) || bezier.length !== 4) {
+        throw new Error("cubicBezier must be a 4-number array [x1, y1, x2, y2]");
+    }
+    var x1 = parseFloat(bezier[0]);
+    var y1 = parseFloat(bezier[1]);
+    var x2 = parseFloat(bezier[2]);
+    var y2 = parseFloat(bezier[3]);
+
+    var t1 = prop.keyTime(k);
+    var t2 = prop.keyTime(k + 1);
+    var dt = t2 - t1;
+    if (dt <= 0) {
+        throw new Error("Keyframes " + k + " and " + (k + 1) + " have non-positive time delta");
+    }
+
+    var v1 = prop.keyValue(k);
+    var v2 = prop.keyValue(k + 1);
+    var dimCount = prop.keyOutTemporalEase(k).length;
+
+    // Compute average speed per temporal-ease dimension
+    var avgSpeeds = [];
+    if (isSpatialProperty(prop)) {
+        // Spatial properties have a single 1D speed dimension (Euclidean distance / dt)
+        var sumSq = 0;
+        for (var d = 0; d < v1.length; d++) {
+            var diff = v2[d] - v1[d];
+            sumSq += diff * diff;
+        }
+        avgSpeeds.push(Math.sqrt(sumSq) / dt);
+    } else if (v1 instanceof Array) {
+        for (var a = 0; a < dimCount; a++) {
+            avgSpeeds.push((v2[a] - v1[a]) / dt);
+        }
+    } else {
+        avgSpeeds.push((v2 - v1) / dt);
+    }
+
+    var outInf = clampInfluence(x1 * 100);
+    var inInf = clampInfluence((1 - x2) * 100);
+
+    var outEaseArr = [];
+    var inEaseArr = [];
+    for (var i = 0; i < dimCount; i++) {
+        var avg = avgSpeeds[i];
+        var outSpeed = (x1 > 0.0001) ? ((y1 / x1) * avg) : 0;
+        var inSpeed = ((1 - x2) > 0.0001) ? (((1 - y2) / (1 - x2)) * avg) : 0;
+        outEaseArr.push(new KeyframeEase(outSpeed, outInf));
+        inEaseArr.push(new KeyframeEase(inSpeed, inInf));
+    }
+
+    // Preserve existing incoming type on k and outgoing type on k+1
+    var kInType = prop.keyInInterpolationType(k);
+    var nextOutType = prop.keyOutInterpolationType(k + 1);
+    prop.setInterpolationTypeAtKey(k, kInType, KeyframeInterpolationType.BEZIER);
+    prop.setInterpolationTypeAtKey(k + 1, KeyframeInterpolationType.BEZIER, nextOutType);
+
+    prop.setTemporalEaseAtKey(k, prop.keyInTemporalEase(k), outEaseArr);
+    prop.setTemporalEaseAtKey(k + 1, inEaseArr, prop.keyOutTemporalEase(k + 1));
+}
+
+// Helper: find keyframe index by keyIndex or timeInSeconds
+function resolveKeyIndex(prop, spec) {
+    if (spec.keyIndex !== undefined && spec.keyIndex !== null) {
+        var idx = parseInt(spec.keyIndex, 10);
+        if (idx < 1 || idx > prop.numKeys) {
+            throw new Error("keyIndex " + idx + " out of range (1.." + prop.numKeys + ")");
+        }
+        return idx;
+    }
+    if (spec.timeInSeconds !== undefined && spec.timeInSeconds !== null) {
+        var targetT = parseFloat(spec.timeInSeconds);
+        var nearest = prop.nearestKeyIndex(targetT);
+        if (Math.abs(prop.keyTime(nearest) - targetT) <= 0.005) {
+            return nearest;
+        }
+        throw new Error("No keyframe found near time " + targetT + "s (nearest is at " + prop.keyTime(nearest) + "s)");
+    }
+    return null;
+}
+
+// Helper: apply generic curve settings to a single keyframe index
+function applySingleKeyframeCurve(prop, k, cfg) {
+    // Optional cubicBezier applied to segment [k -> k+1]
+    if (cfg.cubicBezier) {
+        applyCubicBezierSegment(prop, k, cfg.cubicBezier);
+    }
+
+    // Interpolation types
+    var inType = parseInterpolationType(cfg.inType || cfg.interpolationType);
+    var outType = parseInterpolationType(cfg.outType || cfg.interpolationType);
+
+    // If ease is provided without explicit type, switch that side to BEZIER so ease takes effect
+    var hasInEase = (cfg.inEase !== undefined && cfg.inEase !== null) || cfg.inSpeed !== undefined || cfg.inInfluence !== undefined;
+    var hasOutEase = (cfg.outEase !== undefined && cfg.outEase !== null) || cfg.outSpeed !== undefined || cfg.outInfluence !== undefined;
+    if (hasInEase && !inType) inType = KeyframeInterpolationType.BEZIER;
+    if (hasOutEase && !outType) outType = KeyframeInterpolationType.BEZIER;
+
+    if (inType || outType) {
+        var finalInType = inType || prop.keyInInterpolationType(k);
+        var finalOutType = outType || prop.keyOutInterpolationType(k);
+        prop.setInterpolationTypeAtKey(k, finalInType, finalOutType);
+    }
+
+    // Temporal ease (speed + influence)
+    if (hasInEase || hasOutEase) {
+        var curIn = prop.keyInTemporalEase(k);
+        var curOut = prop.keyOutTemporalEase(k);
+        var dimCount = curIn.length;
+
+        var inSpec = cfg.inEase;
+        if (!inSpec && (cfg.inSpeed !== undefined || cfg.inInfluence !== undefined)) {
+            inSpec = { speed: cfg.inSpeed, influence: cfg.inInfluence };
+        }
+        var outSpec = cfg.outEase;
+        if (!outSpec && (cfg.outSpeed !== undefined || cfg.outInfluence !== undefined)) {
+            outSpec = { speed: cfg.outSpeed, influence: cfg.outInfluence };
+        }
+
+        var newIn = hasInEase ? buildEaseArray(inSpec, dimCount, curIn) : curIn;
+        var newOut = hasOutEase ? buildEaseArray(outSpec, dimCount, curOut) : curOut;
+        prop.setTemporalEaseAtKey(k, newIn, newOut);
+    }
+
+    if (cfg.temporalContinuous !== undefined && cfg.temporalContinuous !== null) {
+        prop.setTemporalContinuousAtKey(k, !!cfg.temporalContinuous);
+    }
+    if (cfg.temporalAutoBezier !== undefined && cfg.temporalAutoBezier !== null) {
+        prop.setTemporalAutoBezierAtKey(k, !!cfg.temporalAutoBezier);
+    }
+
+    // Spatial curve controls (Position / Anchor Point / 2D/3D spatial effect points)
+    if (isSpatialProperty(prop)) {
+        if (cfg.inSpatialTangent !== undefined || cfg.outSpatialTangent !== undefined) {
+            var curInTan = prop.keyInSpatialTangent(k);
+            var curOutTan = prop.keyOutSpatialTangent(k);
+            var newInTan = (cfg.inSpatialTangent !== undefined && cfg.inSpatialTangent !== null) ? cfg.inSpatialTangent : curInTan;
+            var newOutTan = (cfg.outSpatialTangent !== undefined && cfg.outSpatialTangent !== null) ? cfg.outSpatialTangent : curOutTan;
+            prop.setSpatialTangentsAtKey(k, newInTan, newOutTan);
+        }
+        if (cfg.spatialContinuous !== undefined && cfg.spatialContinuous !== null) {
+            prop.setSpatialContinuousAtKey(k, !!cfg.spatialContinuous);
+        }
+        if (cfg.spatialAutoBezier !== undefined && cfg.spatialAutoBezier !== null) {
+            prop.setSpatialAutoBezierAtKey(k, !!cfg.spatialAutoBezier);
+        }
+        if (cfg.roving !== undefined && cfg.roving !== null) {
+            prop.setRovingAtKey(k, !!cfg.roving);
+        }
+    }
+}
+
+// --- getKeyframeCurves: inspect all keyframes and their temporal/spatial curves on any property ---
+function getKeyframeCurves(args) {
+    try {
+        args = args || {};
+        var comp = resolveComposition(args);
+        var layer = resolveLayer(comp, args);
+        var prop = resolveLayerProperty(layer, args);
+
+        var keys = [];
+        for (var k = 1; k <= prop.numKeys; k++) {
+            keys.push(readKeyframeCurveInfo(prop, k));
+        }
+
+        return JSON.stringify({
+            status: "success",
+            composition: comp.name,
+            layer: { name: layer.name, index: layer.index },
+            property: {
+                name: prop.name,
+                matchName: prop.matchName,
+                valueType: getPropertyValueTypeName(prop.propertyValueType),
+                isSpatial: isSpatialProperty(prop),
+                numKeys: prop.numKeys
+            },
+            keyframes: keys
+        }, null, 2);
+    } catch (error) {
+        return JSON.stringify({ status: "error", message: error.toString() }, null, 2);
+    }
+}
+
+// --- setKeyframeCurve: generically adjust temporal & spatial curves on any keyframed property ---
+function setKeyframeCurve(args) {
+    try {
+        args = args || {};
+        var comp = resolveComposition(args);
+        var layer = resolveLayer(comp, args);
+        var prop = resolveLayerProperty(layer, args);
+
+        if (!prop.canVaryOverTime) {
+            throw new Error("Property '" + prop.name + "' cannot be keyframed");
+        }
+
+        // Batch per-keyframe mode: args.keyframes = [{ keyIndex/timeInSeconds, value?, inType?, outType?, inEase?, outEase?, cubicBezier?, inSpatialTangent?, outSpatialTangent?, ... }]
+        if (args.keyframes && args.keyframes instanceof Array && args.keyframes.length > 0) {
+            // Pass 1: if any entry supplies timeInSeconds + value, create/update those keyframes first so all key indices exist
+            for (var p1 = 0; p1 < args.keyframes.length; p1++) {
+                var entry1 = args.keyframes[p1];
+                if (entry1.value !== undefined && entry1.timeInSeconds !== undefined && entry1.timeInSeconds !== null) {
+                    prop.setValueAtTime(parseFloat(entry1.timeInSeconds), entry1.value);
+                }
+            }
+            // Pass 2: apply curve settings
+            for (var p2 = 0; p2 < args.keyframes.length; p2++) {
+                var entry2 = args.keyframes[p2];
+                var kIdx = resolveKeyIndex(prop, entry2);
+                if (kIdx === null) {
+                    throw new Error("Each item in keyframes[] must specify keyIndex or timeInSeconds");
+                }
+                applySingleKeyframeCurve(prop, kIdx, entry2);
+            }
+        } else {
+            if (prop.numKeys === 0) {
+                throw new Error("Property '" + prop.name + "' has no keyframes");
+            }
+
+            // Determine target key indices
+            var targetKeys = [];
+            if (args.keyIndices && args.keyIndices instanceof Array && args.keyIndices.length > 0) {
+                for (var ti = 0; ti < args.keyIndices.length; ti++) {
+                    var idx = parseInt(args.keyIndices[ti], 10);
+                    if (idx < 1 || idx > prop.numKeys) {
+                        throw new Error("keyIndex " + idx + " out of range (1.." + prop.numKeys + ")");
+                    }
+                    targetKeys.push(idx);
+                }
+            } else if (args.keyIndex !== undefined || args.timeInSeconds !== undefined) {
+                targetKeys.push(resolveKeyIndex(prop, args));
+            } else {
+                // Default: apply to all keyframes (or 1..numKeys-1 if only cubicBezier is passed)
+                var limit = (args.cubicBezier && !args.inEase && !args.outEase && !args.interpolationType && !args.inType && !args.outType)
+                    ? prop.numKeys - 1
+                    : prop.numKeys;
+                for (var allK = 1; allK <= limit; allK++) {
+                    targetKeys.push(allK);
+                }
+            }
+
+            for (var t = 0; t < targetKeys.length; t++) {
+                applySingleKeyframeCurve(prop, targetKeys[t], args);
+            }
+        }
+
+        // Return full updated keyframe curve state
+        var updatedKeys = [];
+        for (var rk = 1; rk <= prop.numKeys; rk++) {
+            updatedKeys.push(readKeyframeCurveInfo(prop, rk));
+        }
+
+        return JSON.stringify({
+            status: "success",
+            composition: comp.name,
+            layer: { name: layer.name, index: layer.index },
+            property: {
+                name: prop.name,
+                matchName: prop.matchName,
+                valueType: getPropertyValueTypeName(prop.propertyValueType),
+                isSpatial: isSpatialProperty(prop),
+                numKeys: prop.numKeys
+            },
+            keyframes: updatedKeys
+        }, null, 2);
+    } catch (error) {
+        return JSON.stringify({ status: "error", message: error.toString() }, null, 2);
+    }
+}
+
+// Helper: find or create a nested FolderItem in the Project panel (e.g. "Assets/Video")
+function findOrCreateProjectFolder(folderPath) {
+    if (!folderPath) return null;
+    var parts = String(folderPath).replace(/\\/g, "/").split("/");
+    var parentFolder = app.project.rootFolder;
+
+    for (var p = 0; p < parts.length; p++) {
+        var part = parts[p];
+        if (!part) continue;
+        var found = null;
+        for (var i = 1; i <= app.project.numItems; i++) {
+            var it = app.project.item(i);
+            if (it instanceof FolderItem && it.name === part && it.parentFolder === parentFolder) {
+                found = it;
+                break;
+            }
+        }
+        if (!found) {
+            found = app.project.items.addFolder(part);
+            found.parentFolder = parentFolder;
+        }
+        parentFolder = found;
+    }
+    return parentFolder;
+}
+
+// Helper: find 1-based project item index for an item
+function getProjectItemIndex(targetItem) {
+    for (var i = 1; i <= app.project.numItems; i++) {
+        if (app.project.item(i) === targetItem) return i;
+    }
+    return -1;
+}
+
+// Helper: serialize basic metadata for a FootageItem or CompItem
+function serializeProjectItem(item) {
+    var info = {
+        id: item.id,
+        index: getProjectItemIndex(item),
+        name: item.name,
+        type: (item instanceof CompItem) ? "Composition" : (item instanceof FootageItem ? "Footage" : "Item"),
+        width: item.width || 0,
+        height: item.height || 0,
+        duration: item.duration || 0,
+        frameRate: item.frameRate || 0
+    };
+    if (item instanceof FootageItem) {
+        info.hasVideo = !!item.hasVideo;
+        info.hasAudio = !!item.hasAudio;
+        if (item.file) {
+            info.file = item.file.fsName;
+        }
+    }
+    return info;
+}
+
+// Helper: place an AVItem (FootageItem or CompItem) into a composition with optional transform/fit
+function placeItemInComp(item, comp, opts) {
+    var layer = comp.layers.add(item);
+
+    if (opts.layerName) {
+        layer.name = opts.layerName;
+    }
+    if (opts.startTime !== undefined && opts.startTime !== null) {
+        layer.startTime = parseFloat(opts.startTime);
+    }
+    if (opts.inPoint !== undefined && opts.inPoint !== null) {
+        layer.inPoint = parseFloat(opts.inPoint);
+    }
+    if (opts.outPoint !== undefined && opts.outPoint !== null) {
+        layer.outPoint = parseFloat(opts.outPoint);
+    } else if (opts.duration !== undefined && opts.duration !== null && parseFloat(opts.duration) > 0) {
+        layer.outPoint = layer.inPoint + parseFloat(opts.duration);
+    }
+
+    var hasVisual = (item.width && item.width > 0 && item.height && item.height > 0);
+    if (hasVisual) {
+        if (opts.threeDLayer !== undefined && opts.threeDLayer !== null) {
+            layer.threeDLayer = !!opts.threeDLayer;
+        }
+        if (opts.fitToComp) {
+            var mode = String(opts.fitToComp).toLowerCase();
+            var sx = (comp.width / item.width) * 100;
+            var sy = (comp.height / item.height) * 100;
+            if (mode === "contain" || mode === "fit") {
+                var sMin = Math.min(sx, sy);
+                layer.property("Scale").setValue(layer.threeDLayer ? [sMin, sMin, 100] : [sMin, sMin]);
+            } else if (mode === "cover" || mode === "fill") {
+                var sMax = Math.max(sx, sy);
+                layer.property("Scale").setValue(layer.threeDLayer ? [sMax, sMax, 100] : [sMax, sMax]);
+            } else if (mode === "stretch") {
+                layer.property("Scale").setValue(layer.threeDLayer ? [sx, sy, 100] : [sx, sy]);
+            }
+        }
+        if (opts.position !== undefined && opts.position !== null) {
+            layer.property("Position").setValue(opts.position);
+        }
+        if (opts.scale !== undefined && opts.scale !== null) {
+            layer.property("Scale").setValue(opts.scale);
+        }
+        if (opts.opacity !== undefined && opts.opacity !== null) {
+            layer.property("Opacity").setValue(opts.opacity);
+        }
+    }
+
+    var layerResult = {
+        name: layer.name,
+        index: layer.index,
+        startTime: layer.startTime,
+        inPoint: layer.inPoint,
+        outPoint: layer.outPoint
+    };
+    if (hasVisual) {
+        layerResult.position = layer.property("Position").value;
+        layerResult.scale = layer.property("Scale").value;
+        layerResult.threeDLayer = layer.threeDLayer;
+    }
+    return layerResult;
+}
+
+// --- importFootage: import media/material file into the project and optionally add to a comp ---
+function importFootage(args) {
+    try {
+        args = args || {};
+        if (!args.filePath) {
+            throw new Error("filePath is required");
+        }
+
+        var fileObj = new File(args.filePath);
+        if (!fileObj.exists) {
+            throw new Error("File does not exist: " + args.filePath);
+        }
+
+        var io = new ImportOptions(fileObj);
+
+        if (args.sequence) {
+            io.sequence = true;
+            if (args.forceAlphabetical !== undefined) {
+                io.forceAlphabetical = !!args.forceAlphabetical;
+            }
+        }
+
+        if (args.importAs) {
+            var mode = String(args.importAs).toLowerCase();
+            var targetType = null;
+            if (mode === "footage") targetType = ImportAsType.FOOTAGE;
+            else if (mode === "comp" || mode === "composition") targetType = ImportAsType.COMP;
+            else if (mode === "compcroppedlayers" || mode === "comp_cropped_layers") targetType = ImportAsType.COMP_CROPPED_LAYERS;
+            else if (mode === "project") targetType = ImportAsType.PROJECT;
+            else throw new Error("Invalid importAs value '" + args.importAs + "'. Use 'footage', 'comp', 'compCroppedLayers', or 'project'.");
+
+            if (io.canImportAs(targetType)) {
+                io.importAs = targetType;
+            } else {
+                throw new Error("File '" + fileObj.name + "' cannot be imported as '" + args.importAs + "'");
+            }
+        }
+
+        var importedItem = app.project.importFile(io);
+        if (!importedItem) {
+            throw new Error("After Effects returned null when importing: " + args.filePath);
+        }
+
+        if (args.name) {
+            importedItem.name = args.name;
+        }
+
+        if (args.folderName) {
+            var folder = findOrCreateProjectFolder(args.folderName);
+            if (folder) {
+                importedItem.parentFolder = folder;
+            }
+        }
+
+        var response = {
+            status: "success",
+            message: "Footage imported successfully",
+            item: serializeProjectItem(importedItem)
+        };
+
+        if (args.addToComp) {
+            var comp = resolveComposition(args);
+            response.composition = { name: comp.name, id: comp.id };
+            response.layer = placeItemInComp(importedItem, comp, args);
+        }
+
+        return JSON.stringify(response, null, 2);
+    } catch (error) {
+        return JSON.stringify({ status: "error", message: error.toString() }, null, 2);
+    }
+}
+
+// --- addItemToComp: add an existing Project panel item (footage or precomp) into a composition ---
+function addItemToComp(args) {
+    try {
+        args = args || {};
+        var comp = resolveComposition(args);
+
+        var targetItem = null;
+        if (args.itemIndex !== undefined && args.itemIndex !== null) {
+            var idx = parseInt(args.itemIndex, 10);
+            if (idx < 1 || idx > app.project.numItems) {
+                throw new Error("itemIndex out of bounds: " + idx);
+            }
+            targetItem = app.project.item(idx);
+        } else if (args.itemId !== undefined && args.itemId !== null) {
+            for (var i = 1; i <= app.project.numItems; i++) {
+                if (app.project.item(i).id === args.itemId) {
+                    targetItem = app.project.item(i);
+                    break;
+                }
+            }
+        } else if (args.itemName) {
+            for (var j = 1; j <= app.project.numItems; j++) {
+                if (app.project.item(j).name === args.itemName) {
+                    targetItem = app.project.item(j);
+                    break;
+                }
+            }
+        } else {
+            throw new Error("Must provide itemIndex, itemId, or itemName");
+        }
+
+        if (!targetItem) {
+            throw new Error("Project item not found");
+        }
+        if (!(targetItem instanceof AVItem)) {
+            throw new Error("Project item '" + targetItem.name + "' cannot be added as a layer (must be Footage or Composition)");
+        }
+
+        var layerInfo = placeItemInComp(targetItem, comp, args);
+
+        return JSON.stringify({
+            status: "success",
+            message: "Item added to composition successfully",
+            composition: { name: comp.name, id: comp.id },
+            item: serializeProjectItem(targetItem),
+            layer: layerInfo
+        }, null, 2);
+    } catch (error) {
+        return JSON.stringify({ status: "error", message: error.toString() }, null, 2);
+    }
+}
+
+// --- captureFrame: render a PNG snapshot of a composition at a given time ---
+function captureFrame(args) {
+    try {
+        args = args || {};
+        var comp = resolveComposition(args);
+
+        var targetTime = (args.timeInSeconds !== undefined && args.timeInSeconds !== null)
+            ? parseFloat(args.timeInSeconds)
+            : comp.time;
+
+        if (isNaN(targetTime) || targetTime < 0) {
+            targetTime = 0;
+        }
+        var maxValidTime = Math.max(0, comp.duration - (1 / comp.frameRate));
+        if (targetTime > maxValidTime) {
+            targetTime = maxValidTime;
+        }
+
+        var fileName = args.fileName || "ae_frame_snapshot.png";
+        // Strip any directory separators to keep writes inside the bridge folder
+        fileName = String(fileName).replace(/^.*[\\\/]/, "");
+        if (!fileName || fileName.indexOf(".png") === -1) {
+            fileName = "ae_frame_snapshot.png";
+        }
+
+        var outPath = getBridgeFolderPath() + "/" + fileName;
+        var outFile = new File(outPath);
+        if (outFile.exists) {
+            outFile.remove();
+        }
+
+        comp.saveFrameToPng(targetTime, outFile);
+
+        return JSON.stringify({
+            status: "success",
+            message: "Frame capture requested successfully",
+            composition: {
+                name: comp.name,
+                width: comp.width,
+                height: comp.height,
+                frameRate: comp.frameRate,
+                duration: comp.duration
+            },
+            timeInSeconds: targetTime,
+            filePath: outFile.fsName
+        }, null, 2);
+    } catch (error) {
+        return JSON.stringify({ status: "error", message: error.toString() }, null, 2);
+    }
 }
 
 // --- setCompositionProperties: set duration, frameRate, etc. on active or named comp ---
@@ -1494,6 +2742,694 @@ function getLayerInfo() {
     return JSON.stringify(result, null, 2);
 }
 
+// --- Generic Color Parser Helper (supports "#RRGGBB", [0..1], or [0..255]) ---
+function parseColorRgb(val) {
+    if (!val) return [1, 1, 1];
+    if (typeof val === "string") {
+        var h = val.replace(/^#/, "");
+        if (h.length === 3) {
+            h = h.charAt(0) + h.charAt(0) + h.charAt(1) + h.charAt(1) + h.charAt(2) + h.charAt(2);
+        }
+        if (h.length === 6) {
+            return [
+                parseInt(h.substring(0, 2), 16) / 255.0,
+                parseInt(h.substring(2, 4), 16) / 255.0,
+                parseInt(h.substring(4, 6), 16) / 255.0
+            ];
+        }
+        throw new Error("Invalid hex color string: " + val);
+    }
+    if (val instanceof Array && val.length >= 3) {
+        var r = parseFloat(val[0]), g = parseFloat(val[1]), b = parseFloat(val[2]);
+        if (r > 1 || g > 1 || b > 1) {
+            return [r / 255.0, g / 255.0, b / 255.0];
+        }
+        return [r, g, b];
+    }
+    throw new Error("Color must be '#RRGGBB' or [r, g, b]");
+}
+
+// Helper: find a project item by itemIndex, itemId, or itemName
+function resolveProjectItem(args) {
+    if (args.itemIndex !== undefined && args.itemIndex !== null) {
+        var idx = parseInt(args.itemIndex, 10);
+        if (idx < 1 || idx > app.project.numItems) {
+            throw new Error("itemIndex out of bounds: " + idx);
+        }
+        return app.project.item(idx);
+    }
+    if (args.itemId !== undefined && args.itemId !== null) {
+        for (var i = 1; i <= app.project.numItems; i++) {
+            if (app.project.item(i).id === args.itemId) return app.project.item(i);
+        }
+    }
+    if (args.itemName) {
+        for (var j = 1; j <= app.project.numItems; j++) {
+            if (app.project.item(j).name === args.itemName) return app.project.item(j);
+        }
+    }
+    throw new Error("Project item not found (provide itemIndex, itemId, or itemName)");
+}
+
+// Helper: map blend mode string to BlendingMode enum
+function parseBlendMode(modeStr) {
+    var modes = {
+        "normal": BlendingMode.NORMAL,
+        "add": BlendingMode.ADD,
+        "multiply": BlendingMode.MULTIPLY,
+        "screen": BlendingMode.SCREEN,
+        "overlay": BlendingMode.OVERLAY,
+        "softLight": BlendingMode.SOFT_LIGHT,
+        "hardLight": BlendingMode.HARD_LIGHT,
+        "colorDodge": BlendingMode.COLOR_DODGE,
+        "colorBurn": BlendingMode.COLOR_BURN,
+        "darken": BlendingMode.DARKEN,
+        "lighten": BlendingMode.LIGHTEN,
+        "difference": BlendingMode.DIFFERENCE,
+        "exclusion": BlendingMode.EXCLUSION,
+        "hue": BlendingMode.HUE,
+        "saturation": BlendingMode.SATURATION,
+        "color": BlendingMode.COLOR,
+        "luminosity": BlendingMode.LUMINOSITY
+    };
+    return modes[modeStr];
+}
+
+// --- createAdvancedShapeLayer: multi-group vector Shape Layer with custom Bezier paths, stroke-only outlines, dashes, and Trim Paths ---
+function createAdvancedShapeLayer(args) {
+    try {
+        args = args || {};
+        var comp = resolveComposition(args);
+        var groups = args.groups;
+        if (!groups || !(groups instanceof Array) || groups.length === 0) {
+            throw new Error("groups array with at least one shape group is required");
+        }
+
+        var sl = comp.layers.addShape();
+        sl.name = args.name || "Advanced Shape Layer";
+
+        var rootContents = sl.property("ADBE Root Vectors Group");
+        var createdGroups = [];
+
+        for (var gi = 0; gi < groups.length; gi++) {
+            var gSpec = groups[gi] || {};
+            var grp = rootContents.addProperty("ADBE Vector Group");
+            grp.name = gSpec.name || ("Group " + (gi + 1));
+            var gc = grp.property("ADBE Vectors Group");
+
+            var gType = String(gSpec.type || "rect").toLowerCase();
+            if (gType === "rect" || gType === "rectangle") {
+                var rc = gc.addProperty("ADBE Vector Shape - Rect");
+                if (gSpec.size) rc.property("ADBE Vector Rect Size").setValue(gSpec.size);
+                if (gSpec.position) rc.property("ADBE Vector Rect Position").setValue(gSpec.position);
+                if (gSpec.roundness !== undefined && gSpec.roundness !== null) {
+                    rc.property("ADBE Vector Rect Roundness").setValue(parseFloat(gSpec.roundness));
+                }
+            } else if (gType === "ellipse" || gType === "circle") {
+                var el = gc.addProperty("ADBE Vector Shape - Ellipse");
+                if (gSpec.size) el.property("ADBE Vector Ellipse Size").setValue(gSpec.size);
+                if (gSpec.position) el.property("ADBE Vector Ellipse Position").setValue(gSpec.position);
+            } else if (gType === "polygon" || gType === "star") {
+                var st = gc.addProperty("ADBE Vector Shape - Star");
+                st.property("ADBE Vector Star Type").setValue(gType === "star" ? 1 : 2); // 1=Star, 2=Polygon in AE matchName
+                if (gSpec.points !== undefined) st.property("ADBE Vector Star Points").setValue(parseFloat(gSpec.points));
+                if (gSpec.position) st.property("ADBE Vector Star Position").setValue(gSpec.position);
+                if (gSpec.outerRadius !== undefined) st.property("ADBE Vector Star Outer Radius").setValue(parseFloat(gSpec.outerRadius));
+                else if (gSpec.size) st.property("ADBE Vector Star Outer Radius").setValue(parseFloat(gSpec.size[0]) / 2);
+                if (gType === "star" && gSpec.innerRadius !== undefined) {
+                    st.property("ADBE Vector Star Inner Radius").setValue(parseFloat(gSpec.innerRadius));
+                }
+            } else if (gType === "path") {
+                if (!gSpec.vertices || !(gSpec.vertices instanceof Array) || gSpec.vertices.length < 2) {
+                    throw new Error("Group '" + grp.name + "' with type 'path' requires vertices[] with at least 2 points");
+                }
+                var pg = gc.addProperty("ADBE Vector Shape - Group");
+                var sh = new Shape();
+                sh.vertices = gSpec.vertices;
+                if (gSpec.inTangents && gSpec.inTangents.length === gSpec.vertices.length) {
+                    sh.inTangents = gSpec.inTangents;
+                }
+                if (gSpec.outTangents && gSpec.outTangents.length === gSpec.vertices.length) {
+                    sh.outTangents = gSpec.outTangents;
+                }
+                sh.closed = (gSpec.closed !== undefined) ? !!gSpec.closed : true;
+                pg.property("ADBE Vector Shape").setValue(sh);
+            } else {
+                throw new Error("Unsupported shape group type: " + gType);
+            }
+
+            // Optional Stroke (supports dashes, round caps/joins, stroke-only shapes!)
+            if (gSpec.stroke && gSpec.stroke.width > 0) {
+                var strokeProp = gc.addProperty("ADBE Vector Graphic - Stroke");
+                strokeProp.property("ADBE Vector Stroke Color").setValue(parseColorRgb(gSpec.stroke.color || "#FFFFFF"));
+                strokeProp.property("ADBE Vector Stroke Width").setValue(parseFloat(gSpec.stroke.width));
+                if (gSpec.stroke.opacity !== undefined) {
+                    strokeProp.property("ADBE Vector Stroke Opacity").setValue(parseFloat(gSpec.stroke.opacity));
+                }
+                if (gSpec.stroke.lineCap) {
+                    var lcMap = { "butt": 1, "round": 2, "projecting": 3 };
+                    var lcVal = lcMap[String(gSpec.stroke.lineCap).toLowerCase()];
+                    if (lcVal) strokeProp.property("ADBE Vector Stroke Line Cap").setValue(lcVal);
+                }
+                if (gSpec.stroke.lineJoin) {
+                    var ljMap = { "miter": 1, "round": 2, "bevel": 3 };
+                    var ljVal = ljMap[String(gSpec.stroke.lineJoin).toLowerCase()];
+                    if (ljVal) strokeProp.property("ADBE Vector Stroke Line Join").setValue(ljVal);
+                }
+                if (gSpec.stroke.dashes && gSpec.stroke.dashes instanceof Array && gSpec.stroke.dashes.length > 0) {
+                    var dashesGroup = strokeProp.property("ADBE Vector Stroke Dashes");
+                    var dashMatchNames = [
+                        "ADBE Vector Stroke Dash 1", "ADBE Vector Stroke Gap 1",
+                        "ADBE Vector Stroke Dash 2", "ADBE Vector Stroke Gap 2",
+                        "ADBE Vector Stroke Dash 3", "ADBE Vector Stroke Gap 3"
+                    ];
+                    for (var di = 0; di < Math.min(gSpec.stroke.dashes.length, dashMatchNames.length); di++) {
+                        dashesGroup.addProperty(dashMatchNames[di]).setValue(parseFloat(gSpec.stroke.dashes[di]));
+                    }
+                    if (gSpec.stroke.dashOffset !== undefined) {
+                        dashesGroup.addProperty("ADBE Vector Stroke Offset").setValue(parseFloat(gSpec.stroke.dashOffset));
+                    }
+                }
+            }
+
+            // Optional Fill (omit to create clean stroke-only shapes!)
+            if (gSpec.fill) {
+                var fillProp = gc.addProperty("ADBE Vector Graphic - Fill");
+                fillProp.property("ADBE Vector Fill Color").setValue(parseColorRgb(gSpec.fill.color || "#FFFFFF"));
+                if (gSpec.fill.opacity !== undefined) {
+                    fillProp.property("ADBE Vector Fill Opacity").setValue(parseFloat(gSpec.fill.opacity));
+                }
+            }
+
+            // Optional Trim Paths
+            if (gSpec.trimPaths) {
+                var tr = gc.addProperty("ADBE Vector Filter - Trim");
+                if (gSpec.trimPaths.start !== undefined) tr.property("ADBE Vector Trim Start").setValue(parseFloat(gSpec.trimPaths.start));
+                if (gSpec.trimPaths.end !== undefined) tr.property("ADBE Vector Trim End").setValue(parseFloat(gSpec.trimPaths.end));
+                if (gSpec.trimPaths.offset !== undefined) tr.property("ADBE Vector Trim Offset").setValue(parseFloat(gSpec.trimPaths.offset));
+            }
+
+            // Optional Group Transform
+            if (gSpec.transform) {
+                var gTr = grp.property("ADBE Vector Transform Group");
+                if (gSpec.transform.anchorPoint) gTr.property("ADBE Vector Anchor").setValue(gSpec.transform.anchorPoint);
+                if (gSpec.transform.position) gTr.property("ADBE Vector Position").setValue(gSpec.transform.position);
+                if (gSpec.transform.scale) gTr.property("ADBE Vector Scale").setValue(gSpec.transform.scale);
+                if (gSpec.transform.rotation !== undefined) gTr.property("ADBE Vector Rotation").setValue(parseFloat(gSpec.transform.rotation));
+                if (gSpec.transform.skew !== undefined) gTr.property("ADBE Vector Skew").setValue(parseFloat(gSpec.transform.skew));
+                if (gSpec.transform.skewAxis !== undefined) gTr.property("ADBE Vector Skew Axis").setValue(parseFloat(gSpec.transform.skewAxis));
+                if (gSpec.transform.opacity !== undefined) gTr.property("ADBE Vector Group Opacity").setValue(parseFloat(gSpec.transform.opacity));
+            }
+
+            createdGroups.push({ name: grp.name, type: gType });
+        }
+
+        // Layer-level properties
+        if (args.threeDLayer !== undefined) sl.threeDLayer = !!args.threeDLayer;
+        var lTr = sl.property("ADBE Transform Group");
+        if (args.anchorPoint) lTr.property("ADBE Anchor Point").setValue(args.anchorPoint);
+        if (args.position) lTr.property("ADBE Position").setValue(args.position);
+        if (args.scale) lTr.property("ADBE Scale").setValue(args.scale);
+        if (args.rotation !== undefined) {
+            lTr.property(sl.threeDLayer ? "ADBE Rotate Z" : "ADBE Rotate Z").setValue(parseFloat(args.rotation));
+        }
+        if (args.opacity !== undefined) lTr.property("ADBE Opacity").setValue(parseFloat(args.opacity));
+        if (args.motionBlur !== undefined) sl.motionBlur = !!args.motionBlur;
+        if (args.blendMode) {
+            var bm = parseBlendMode(args.blendMode);
+            if (bm !== undefined) sl.blendingMode = bm;
+        }
+        if (args.startTime !== undefined) sl.startTime = parseFloat(args.startTime);
+        if (args.inPoint !== undefined) sl.inPoint = parseFloat(args.inPoint);
+        if (args.outPoint !== undefined) sl.outPoint = parseFloat(args.outPoint);
+        else if (args.duration !== undefined && parseFloat(args.duration) > 0) {
+            sl.outPoint = sl.inPoint + parseFloat(args.duration);
+        }
+
+        return JSON.stringify({
+            status: "success",
+            message: "Advanced shape layer created successfully",
+            composition: comp.name,
+            layer: {
+                name: sl.name,
+                index: sl.index,
+                inPoint: sl.inPoint,
+                outPoint: sl.outPoint,
+                groups: createdGroups
+            }
+        }, null, 2);
+    } catch (error) {
+        return JSON.stringify({ status: "error", message: error.toString() + (error.line ? " (line " + error.line + ")" : "") }, null, 2);
+    }
+}
+
+// --- setLayerHierarchy: parenting, AE 2023+ arbitrary track mattes, stack ordering, motionBlur, anchorPoint, timing ---
+function setLayerHierarchy(args) {
+    try {
+        args = args || {};
+        var comp = resolveComposition(args);
+        var layer = resolveLayer(comp, args);
+        var changed = [];
+
+        // 1. Parenting (with optional local transform override to avoid AE auto-compensation surprises)
+        if (args.clearParent) {
+            layer.parent = null;
+            changed.push("clearParent");
+        } else if (args.parentLayerIndex !== undefined || args.parentLayerName) {
+            var parentLayer = resolveLayer(comp, {
+                layerIndex: args.parentLayerIndex,
+                layerName: args.parentLayerName
+            });
+            layer.parent = parentLayer;
+            changed.push("parent");
+            var lTr = layer.property("ADBE Transform Group");
+            if (args.resetLocalTransform) {
+                lTr.property("ADBE Position").setValue(layer.threeDLayer ? [0, 0, 0] : [0, 0]);
+                lTr.property("ADBE Rotate Z").setValue(0);
+                lTr.property("ADBE Scale").setValue(layer.threeDLayer ? [100, 100, 100] : [100, 100]);
+                changed.push("resetLocalTransform");
+            }
+            if (args.localPosition) { lTr.property("ADBE Position").setValue(args.localPosition); changed.push("localPosition"); }
+            if (args.localRotation !== undefined) { lTr.property("ADBE Rotate Z").setValue(parseFloat(args.localRotation)); changed.push("localRotation"); }
+            if (args.localScale) { lTr.property("ADBE Scale").setValue(args.localScale); changed.push("localScale"); }
+        }
+
+        // 2. AE 2023+ arbitrary Track Matte (layer.setTrackMatte) with fallback to legacy trackMatteType
+        if (args.trackMatteType !== undefined && args.trackMatteType !== null) {
+            var matteMap = {
+                "none": TrackMatteType.NO_TRACK_MATTE,
+                "alpha": TrackMatteType.ALPHA,
+                "alphaInverted": TrackMatteType.ALPHA_INVERTED,
+                "luma": TrackMatteType.LUMA,
+                "lumaInverted": TrackMatteType.LUMA_INVERTED
+            };
+            var mType = matteMap[args.trackMatteType];
+            if (mType === undefined) {
+                throw new Error("Invalid trackMatteType: " + args.trackMatteType);
+            }
+            if (mType === TrackMatteType.NO_TRACK_MATTE) {
+                if (typeof layer.removeTrackMatte === "function") layer.removeTrackMatte();
+                else layer.trackMatteType = TrackMatteType.NO_TRACK_MATTE;
+                changed.push("removeTrackMatte");
+            } else if ((args.trackMatteLayerIndex !== undefined || args.trackMatteLayerName) && typeof layer.setTrackMatte === "function") {
+                var matteLayer = resolveLayer(comp, {
+                    layerIndex: args.trackMatteLayerIndex,
+                    layerName: args.trackMatteLayerName
+                });
+                layer.setTrackMatte(matteLayer, mType);
+                if (args.keepMatteVisible) {
+                    matteLayer.enabled = true;
+                }
+                changed.push("setTrackMatte");
+            } else {
+                layer.trackMatteType = mType;
+                changed.push("trackMatteType");
+            }
+        }
+
+        // 3. Layer stack ordering
+        if (args.moveToBeginning) { layer.moveToBeginning(); changed.push("moveToBeginning"); }
+        else if (args.moveToEnd) { layer.moveToEnd(); changed.push("moveToEnd"); }
+        else if (args.moveBeforeLayerIndex !== undefined) {
+            layer.moveBefore(comp.layer(parseInt(args.moveBeforeLayerIndex, 10)));
+            changed.push("moveBefore");
+        } else if (args.moveAfterLayerIndex !== undefined) {
+            layer.moveAfter(comp.layer(parseInt(args.moveAfterLayerIndex, 10)));
+            changed.push("moveAfter");
+        }
+
+        // 4. Compositing switches, anchorPoint, and independent startTime/inPoint/outPoint
+        if (args.anchorPoint) {
+            layer.property("ADBE Transform Group").property("ADBE Anchor Point").setValue(args.anchorPoint);
+            changed.push("anchorPoint");
+        }
+        if (args.motionBlur !== undefined) { layer.motionBlur = !!args.motionBlur; changed.push("motionBlur"); }
+        if (args.collapseTransformation !== undefined && layer.canSetCollapseTransformation) {
+            layer.collapseTransformation = !!args.collapseTransformation;
+            changed.push("collapseTransformation");
+        }
+        if (args.adjustmentLayer !== undefined) { layer.adjustmentLayer = !!args.adjustmentLayer; changed.push("adjustmentLayer"); }
+        if (args.guideLayer !== undefined) { layer.guideLayer = !!args.guideLayer; changed.push("guideLayer"); }
+        if (args.locked !== undefined) { layer.locked = !!args.locked; changed.push("locked"); }
+        if (args.label !== undefined) { layer.label = parseInt(args.label, 10); changed.push("label"); }
+        if (args.startTime !== undefined) { layer.startTime = parseFloat(args.startTime); changed.push("startTime"); }
+        if (args.inPoint !== undefined) { layer.inPoint = parseFloat(args.inPoint); changed.push("inPoint"); }
+        if (args.outPoint !== undefined) { layer.outPoint = parseFloat(args.outPoint); changed.push("outPoint"); }
+
+        return JSON.stringify({
+            status: "success",
+            composition: comp.name,
+            layer: {
+                name: layer.name,
+                index: layer.index,
+                parent: layer.parent ? { name: layer.parent.name, index: layer.parent.index } : null,
+                motionBlur: layer.motionBlur,
+                inPoint: layer.inPoint,
+                outPoint: layer.outPoint,
+                startTime: layer.startTime
+            },
+            changedProperties: changed
+        }, null, 2);
+    } catch (error) {
+        return JSON.stringify({ status: "error", message: error.toString() }, null, 2);
+    }
+}
+
+// --- precomposeLayers: precompose specified layers into a nested sub-composition ---
+function precomposeLayers(args) {
+    try {
+        args = args || {};
+        var comp = resolveComposition(args);
+        var indices = [];
+
+        if (args.layerIndices && args.layerIndices instanceof Array && args.layerIndices.length > 0) {
+            for (var i = 0; i < args.layerIndices.length; i++) {
+                var idx = parseInt(args.layerIndices[i], 10);
+                if (idx < 1 || idx > comp.numLayers) throw new Error("Layer index out of bounds: " + idx);
+                indices.push(idx);
+            }
+        } else if (args.layerNames && args.layerNames instanceof Array && args.layerNames.length > 0) {
+            for (var n = 0; n < args.layerNames.length; n++) {
+                var targetName = args.layerNames[n];
+                var found = false;
+                for (var li = 1; li <= comp.numLayers; li++) {
+                    if (comp.layer(li).name === targetName) {
+                        indices.push(li);
+                        found = true;
+                        break;
+                    }
+                }
+                if (!found) throw new Error("Layer not found: " + targetName);
+            }
+        } else {
+            throw new Error("Must provide layerIndices[] or layerNames[]");
+        }
+
+        var precompName = args.name || "Pre-comp";
+        var moveAllAttributes = (args.moveAllAttributes !== undefined) ? !!args.moveAllAttributes : true;
+        var newComp = comp.layers.precompose(indices, precompName, moveAllAttributes);
+
+        if (args.folderName) {
+            var folder = findOrCreateProjectFolder(args.folderName);
+            if (folder) newComp.parentFolder = folder;
+        }
+        if (args.motionBlur !== undefined) newComp.motionBlur = !!args.motionBlur;
+        if (args.shutterAngle !== undefined) newComp.shutterAngle = parseFloat(args.shutterAngle);
+        if (args.openNewComp) newComp.openInViewer();
+
+        return JSON.stringify({
+            status: "success",
+            message: "Layers precomposed successfully",
+            parentComposition: comp.name,
+            precomp: serializeProjectItem(newComp)
+        }, null, 2);
+    } catch (error) {
+        return JSON.stringify({ status: "error", message: error.toString() }, null, 2);
+    }
+}
+
+// --- manageProjectItems: create folders, move/rename/delete items, open comp in Viewer, update comp settings ---
+function manageProjectItems(args) {
+    try {
+        args = args || {};
+        var action = String(args.action || "").toLowerCase();
+        if (!action) throw new Error("action is required ('createFolder', 'moveItem', 'renameItem', 'deleteItem', 'openComp', 'setCompSettings')");
+
+        if (action === "createfolder") {
+            if (!args.folderPath) throw new Error("folderPath is required");
+            var folder = findOrCreateProjectFolder(args.folderPath);
+            return JSON.stringify({
+                status: "success",
+                action: "createFolder",
+                folder: { id: folder.id, index: getProjectItemIndex(folder), name: folder.name }
+            }, null, 2);
+        }
+
+        if (action === "moveitem") {
+            var itemToMove = resolveProjectItem(args);
+            var destFolder = args.folderPath ? findOrCreateProjectFolder(args.folderPath) : app.project.rootFolder;
+            itemToMove.parentFolder = destFolder;
+            return JSON.stringify({
+                status: "success",
+                action: "moveItem",
+                item: serializeProjectItem(itemToMove),
+                destinationFolder: destFolder === app.project.rootFolder ? "/" : destFolder.name
+            }, null, 2);
+        }
+
+        if (action === "renameitem") {
+            if (!args.newName) throw new Error("newName is required");
+            var itemToRename = resolveProjectItem(args);
+            var oldName = itemToRename.name;
+            itemToRename.name = args.newName;
+            return JSON.stringify({
+                status: "success",
+                action: "renameItem",
+                oldName: oldName,
+                item: serializeProjectItem(itemToRename)
+            }, null, 2);
+        }
+
+        if (action === "deleteitem") {
+            var itemToDel = resolveProjectItem(args);
+            var delInfo = { id: itemToDel.id, name: itemToDel.name };
+            itemToDel.remove();
+            return JSON.stringify({ status: "success", action: "deleteItem", deleted: delInfo }, null, 2);
+        }
+
+        if (action === "opencomp") {
+            var compToOpen = resolveComposition(args);
+            compToOpen.openInViewer();
+            return JSON.stringify({
+                status: "success",
+                action: "openComp",
+                composition: serializeProjectItem(compToOpen)
+            }, null, 2);
+        }
+
+        if (action === "setcompsettings") {
+            var comp = resolveComposition(args);
+            var changed = [];
+            if (args.width !== undefined && args.height !== undefined) {
+                comp.width = parseInt(args.width, 10);
+                comp.height = parseInt(args.height, 10);
+                changed.push("dimensions");
+            }
+            if (args.duration !== undefined) { comp.duration = parseFloat(args.duration); changed.push("duration"); }
+            if (args.frameRate !== undefined) { comp.frameRate = parseFloat(args.frameRate); changed.push("frameRate"); }
+            if (args.motionBlur !== undefined) { comp.motionBlur = !!args.motionBlur; changed.push("motionBlur"); }
+            if (args.shutterAngle !== undefined) { comp.shutterAngle = parseFloat(args.shutterAngle); changed.push("shutterAngle"); }
+            if (args.shutterPhase !== undefined) { comp.shutterPhase = parseFloat(args.shutterPhase); changed.push("shutterPhase"); }
+            if (args.bgColor !== undefined) { comp.bgColor = parseColorRgb(args.bgColor); changed.push("bgColor"); }
+            return JSON.stringify({
+                status: "success",
+                action: "setCompSettings",
+                composition: serializeProjectItem(comp),
+                motionBlur: comp.motionBlur,
+                shutterAngle: comp.shutterAngle,
+                changedProperties: changed
+            }, null, 2);
+        }
+
+        throw new Error("Unsupported action: " + args.action);
+    } catch (error) {
+        return JSON.stringify({ status: "error", message: error.toString() }, null, 2);
+    }
+}
+
+// --- setTextStyle: rich typography formatting (tracking, stroke, justification) & Source Text keyframes ---
+function setTextStyle(args) {
+    try {
+        args = args || {};
+        var comp = resolveComposition(args);
+        var layer = resolveLayer(comp, args);
+        if (!(layer instanceof TextLayer)) {
+            throw new Error("Layer '" + layer.name + "' is not a TextLayer");
+        }
+
+        var textProp = layer.property("ADBE Text Properties").property("ADBE Text Document");
+
+        function applyDocStyle(td, cfg) {
+            if (cfg.resetCharStyle) td.resetCharStyle();
+            if (cfg.text !== undefined && cfg.text !== null) td.text = String(cfg.text);
+            if (cfg.font) td.font = String(cfg.font);
+            if (cfg.fontSize !== undefined) td.fontSize = parseFloat(cfg.fontSize);
+            if (cfg.fillColor !== undefined) {
+                td.applyFill = true;
+                td.fillColor = parseColorRgb(cfg.fillColor);
+            }
+            if (cfg.applyFill !== undefined) td.applyFill = !!cfg.applyFill;
+            if (cfg.strokeColor !== undefined) {
+                td.applyStroke = true;
+                td.strokeColor = parseColorRgb(cfg.strokeColor);
+            }
+            if (cfg.strokeWidth !== undefined) td.strokeWidth = parseFloat(cfg.strokeWidth);
+            if (cfg.applyStroke !== undefined) td.applyStroke = !!cfg.applyStroke;
+            if (cfg.tracking !== undefined) td.tracking = parseFloat(cfg.tracking);
+            if (cfg.leading !== undefined) td.leading = parseFloat(cfg.leading);
+            if (cfg.allCaps !== undefined) td.allCaps = !!cfg.allCaps;
+            if (cfg.smallCaps !== undefined) td.smallCaps = !!cfg.smallCaps;
+            if (cfg.justification) {
+                var j = String(cfg.justification).toLowerCase();
+                if (j === "left") td.justification = ParagraphJustification.LEFT_JUSTIFY;
+                else if (j === "center") td.justification = ParagraphJustification.CENTER_JUSTIFY;
+                else if (j === "right") td.justification = ParagraphJustification.RIGHT_JUSTIFY;
+            }
+        }
+
+        // Apply base style first if any non-keyframe fields are provided
+        var baseDoc = textProp.value;
+        applyDocStyle(baseDoc, args);
+        textProp.setValue(baseDoc);
+
+        // Optional Source Text keyframes (e.g., lyric reveal / character scramble / counters)
+        var keyedCount = 0;
+        if (args.keyframes && args.keyframes instanceof Array && args.keyframes.length > 0) {
+            for (var k = 0; k < args.keyframes.length; k++) {
+                var kf = args.keyframes[k];
+                if (kf.timeInSeconds === undefined || kf.timeInSeconds === null) {
+                    throw new Error("Each entry in keyframes[] requires timeInSeconds");
+                }
+                var kDoc = textProp.value;
+                applyDocStyle(kDoc, kf);
+                textProp.setValueAtTime(parseFloat(kf.timeInSeconds), kDoc);
+                keyedCount++;
+            }
+        }
+
+        var finalDoc = textProp.value;
+        return JSON.stringify({
+            status: "success",
+            composition: comp.name,
+            layer: { name: layer.name, index: layer.index },
+            textDocument: {
+                text: finalDoc.text,
+                font: finalDoc.font,
+                fontSize: finalDoc.fontSize,
+                tracking: finalDoc.tracking,
+                numKeys: textProp.numKeys
+            },
+            keyframesApplied: keyedCount
+        }, null, 2);
+    } catch (error) {
+        return JSON.stringify({ status: "error", message: error.toString() }, null, 2);
+    }
+}
+
+// --- listInstalledEffects: inspect AE environment & query installed effects (matchName + localized displayName) ---
+function listInstalledEffects(args) {
+    try {
+        args = args || {};
+        var query = args.query ? String(args.query).toLowerCase() : "";
+        var thirdPartyOnly = !!args.thirdPartyOnly;
+        var limit = (args.limit !== undefined && args.limit !== null) ? parseInt(args.limit, 10) : 100;
+        if (limit < 0) limit = 0;
+
+        var matched = [];
+        var totalScanned = app.effects.length;
+        for (var i = 0; i < totalScanned; i++) {
+            var ef = app.effects[i];
+            var mn = ef.matchName || "";
+            var dn = ef.displayName || "";
+            var cat = ef.category || "";
+
+            if (thirdPartyOnly && (mn.indexOf("ADBE ") === 0 || mn.indexOf("CC ") === 0 || mn.indexOf("CS ") === 0)) {
+                continue;
+            }
+            if (query) {
+                var hay = (mn + " " + dn + " " + cat).toLowerCase();
+                if (hay.indexOf(query) === -1) continue;
+            }
+            matched.push({ matchName: mn, displayName: dn, category: cat });
+            if (limit > 0 && matched.length >= limit) break;
+        }
+
+        return JSON.stringify({
+            status: "success",
+            environment: {
+                version: app.version,
+                isoLanguage: app.isoLanguage,
+                totalInstalledEffects: totalScanned
+            },
+            returnedCount: matched.length,
+            effects: matched
+        }, null, 2);
+    } catch (error) {
+        return JSON.stringify({ status: "error", message: error.toString() }, null, 2);
+    }
+}
+
+// --- captureFramesBatch: extract multiple PNG frames of a comp in one call (explicit times[] or time range + fps) ---
+function captureFramesBatch(args) {
+    var tmpComp = null;
+    try {
+        args = args || {};
+        var comp = resolveComposition(args);
+        var times = [];
+
+        if (args.times && args.times instanceof Array && args.times.length > 0) {
+            for (var i = 0; i < args.times.length; i++) {
+                times.push(parseFloat(args.times[i]));
+            }
+        } else {
+            var startT = (args.startTime !== undefined) ? parseFloat(args.startTime) : 0;
+            var endT = (args.endTime !== undefined) ? parseFloat(args.endTime) : comp.duration;
+            var sampleFps = (args.fps !== undefined && parseFloat(args.fps) > 0) ? parseFloat(args.fps) : 2;
+            var step = 1.0 / sampleFps;
+            for (var t = startT; t <= endT + 0.0001; t += step) {
+                times.push(t);
+                if (times.length >= 200) break; // safety cap
+            }
+        }
+
+        if (times.length === 0) throw new Error("No frame timestamps to capture");
+
+        var outFolderPath = args.outputDir ? String(args.outputDir).replace(/\\/g, "/") : (getBridgeFolderPath() + "/batch_" + new Date().getTime());
+        var outFolder = new Folder(outFolderPath);
+        if (!outFolder.exists) outFolder.create();
+
+        var prefix = args.filePrefix || "frame";
+        var renderComp = comp;
+        var maxWidth = (args.maxWidth !== undefined && args.maxWidth !== null) ? parseInt(args.maxWidth, 10) : 0;
+
+        if (maxWidth > 0 && maxWidth < comp.width) {
+            var scaledH = Math.max(2, Math.round(maxWidth * comp.height / comp.width));
+            tmpComp = app.project.items.addComp("_MCP_TMP_BATCH", maxWidth, scaledH, 1.0, comp.duration, comp.frameRate);
+            var lyr = tmpComp.layers.add(comp);
+            var sc = (maxWidth / comp.width) * 100.0;
+            lyr.property("ADBE Transform Group").property("ADBE Scale").setValue([sc, sc]);
+            renderComp = tmpComp;
+        }
+
+        var maxValidTime = Math.max(0, comp.duration - (1 / comp.frameRate));
+        var files = [];
+        for (var k = 0; k < times.length; k++) {
+            var ts = times[k];
+            if (ts < 0) ts = 0;
+            if (ts > maxValidTime) ts = maxValidTime;
+            var idxStr = ("000" + k).slice(-3);
+            var outFile = new File(outFolder.fsName + "/" + prefix + "_" + idxStr + "_" + ts.toFixed(2) + "s.png");
+            renderComp.saveFrameToPng(ts, outFile);
+            files.push({ index: k, timeInSeconds: ts, filePath: outFile.fsName });
+        }
+
+        return JSON.stringify({
+            status: "success",
+            composition: comp.name,
+            outputDir: outFolder.fsName,
+            renderResolution: [renderComp.width, renderComp.height],
+            frameCount: files.length,
+            frames: files
+        }, null, 2);
+    } catch (error) {
+        return JSON.stringify({ status: "error", message: error.toString() }, null, 2);
+    } finally {
+        if (tmpComp) {
+            try { tmpComp.remove(); } catch (eClean) {}
+        }
+    }
+}
+
 // Execute command
 function executeCommand(command, args) {
     var result = "";
@@ -1595,6 +3531,86 @@ function executeCommand(command, args) {
                 result = setLayerMask(args);
                 logToPanel("Returned from setLayerMask.");
                 break;
+            case "getLayerEffects":
+                logToPanel("Calling getLayerEffects function...");
+                result = getLayerEffects(args);
+                logToPanel("Returned from getLayerEffects.");
+                break;
+            case "captureFrame":
+                logToPanel("Calling captureFrame function...");
+                result = captureFrame(args);
+                logToPanel("Returned from captureFrame.");
+                break;
+            case "createNullObject":
+                logToPanel("Calling createNullObject function...");
+                result = createNullObject(args);
+                logToPanel("Returned from createNullObject.");
+                break;
+            case "setEffectProperties":
+                logToPanel("Calling setEffectProperties function...");
+                result = setEffectProperties(args);
+                logToPanel("Returned from setEffectProperties.");
+                break;
+            case "removeEffect":
+                logToPanel("Calling removeEffect function...");
+                result = removeEffect(args);
+                logToPanel("Returned from removeEffect.");
+                break;
+            case "getKeyframeCurves":
+                logToPanel("Calling getKeyframeCurves function...");
+                result = getKeyframeCurves(args);
+                logToPanel("Returned from getKeyframeCurves.");
+                break;
+            case "setKeyframeCurve":
+                logToPanel("Calling setKeyframeCurve function...");
+                result = setKeyframeCurve(args);
+                logToPanel("Returned from setKeyframeCurve.");
+                break;
+            case "importFootage":
+                logToPanel("Calling importFootage function...");
+                result = importFootage(args);
+                logToPanel("Returned from importFootage.");
+                break;
+            case "addItemToComp":
+                logToPanel("Calling addItemToComp function...");
+                result = addItemToComp(args);
+                logToPanel("Returned from addItemToComp.");
+                break;
+            case "createAdvancedShapeLayer":
+                logToPanel("Calling createAdvancedShapeLayer function...");
+                result = createAdvancedShapeLayer(args);
+                logToPanel("Returned from createAdvancedShapeLayer.");
+                break;
+            case "setLayerHierarchy":
+                logToPanel("Calling setLayerHierarchy function...");
+                result = setLayerHierarchy(args);
+                logToPanel("Returned from setLayerHierarchy.");
+                break;
+            case "precomposeLayers":
+                logToPanel("Calling precomposeLayers function...");
+                result = precomposeLayers(args);
+                logToPanel("Returned from precomposeLayers.");
+                break;
+            case "manageProjectItems":
+                logToPanel("Calling manageProjectItems function...");
+                result = manageProjectItems(args);
+                logToPanel("Returned from manageProjectItems.");
+                break;
+            case "setTextStyle":
+                logToPanel("Calling setTextStyle function...");
+                result = setTextStyle(args);
+                logToPanel("Returned from setTextStyle.");
+                break;
+            case "listInstalledEffects":
+                logToPanel("Calling listInstalledEffects function...");
+                result = listInstalledEffects(args);
+                logToPanel("Returned from listInstalledEffects.");
+                break;
+            case "captureFramesBatch":
+                logToPanel("Calling captureFramesBatch function...");
+                result = captureFramesBatch(args);
+                logToPanel("Returned from captureFramesBatch.");
+                break;
             default:
                 result = JSON.stringify({ error: "Unknown command: " + command });
         }
@@ -1618,6 +3634,11 @@ function executeCommand(command, args) {
             // We'll still continue with the original string
         }
         
+        // Update command file status BEFORE writing result file so rapid back-to-back commands aren't clobbered
+        logToPanel("Updating command status to completed...");
+        updateCommandStatus("completed");
+        logToPanel("Command status updated.");
+
         var resultFile = new File(getResultFilePath());
         resultFile.encoding = "UTF-8"; // Ensure UTF-8 encoding
         logToPanel("Opening result file for writing...");
@@ -1642,11 +3663,6 @@ function executeCommand(command, args) {
         
         logToPanel("Command completed successfully: " + command); // Changed log message
         statusText.text = "Command completed: " + command;
-        
-        // Update command file status
-        logToPanel("Updating command status to completed...");
-        updateCommandStatus("completed");
-        logToPanel("Command status updated.");
         
     } catch (error) {
         var errorMsg = "ERROR in executeCommand for '" + command + "': " + error.toString() + (error.line ? " (line: " + error.line + ")" : "");
@@ -1747,10 +3763,25 @@ function checkForCommands() {
     isChecking = false;
 }
 
-// Set up timer to check for commands
+// Set up timer to check for commands (register on $.global so scheduleTask finds it from ScriptUI scope)
 function startCommandChecker() {
-    app.scheduleTask("checkForCommands()", checkInterval, true);
+    if ($.global.__aeMcpTaskId) {
+        try { app.cancelTask($.global.__aeMcpTaskId); } catch (e) {}
+    }
+    $.global.__aeMcpCheckForCommands = checkForCommands;
+    $.global.__aeMcpTaskId = app.scheduleTask(
+        "if (typeof __aeMcpCheckForCommands === 'function') { __aeMcpCheckForCommands(); }",
+        checkInterval,
+        true
+    );
 }
+
+panel.onClose = function() {
+    if ($.global.__aeMcpTaskId) {
+        try { app.cancelTask($.global.__aeMcpTaskId); } catch (e) {}
+        $.global.__aeMcpTaskId = null;
+    }
+};
 
 // Add manual check button
 var checkButton = panel.add("button", undefined, "Check for Commands Now");

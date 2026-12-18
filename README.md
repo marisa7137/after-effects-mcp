@@ -215,6 +215,22 @@ You can animate layers with:
 | `duplicateLayer`            | Duplicate a layer                     |
 | `deleteLayer`               | Delete a layer                        |
 | `setLayerMask`              | Create/modify layer masks             |
+| `get-layer-effects`         | Inspect applied effects (built-in & third-party) and their parameters |
+| `set-effect-properties`     | Modify parameter values and expressions on existing effects |
+| `remove-effect`             | Remove an effect from a layer |
+| `create-null-object`        | Create a Null Object layer |
+| `get-keyframe-curves`       | Inspect keyframe interpolation, speed/influence handles, and spatial tangents |
+| `set-keyframe-curve`        | Generically shape keyframe curves (temporal ease, cubic-bezier, spatial tangents, roving, batch) |
+| `import-footage`            | Import video, image, audio, PSD/AI, or image sequences (and optionally add to comp) |
+| `add-item-to-comp`          | Add an existing Project panel footage item or precomp into a composition |
+| `capture-frame`             | Render a PNG snapshot of a composition frame for visual review |
+| `capture-frames-batch`      | Batch render multiple PNG snapshots at explicit timestamps or a target FPS (with optional downscaling) |
+| `create-advanced-shape`     | Create multi-group vector shape layers with custom Bezier paths, stroke-only outlines, dashes, and Trim Paths |
+| `set-layer-hierarchy`       | Configure parenting (with local transform reset), AE 2023+ track mattes, stack order, motion blur, and timing |
+| `precompose-layers`         | Precompose multiple layers into a nested sub-composition and file into a Project folder |
+| `manage-project-items`      | Create folders, move/rename/delete Project items, open comps in Viewer, and configure comp settings |
+| `set-text-style`            | Style TextLayer typography (tracking, leading, stroke, justification) and animate Source Text keyframes |
+| `list-installed-effects`    | Inspect AE version/locale and search installed built-in & third-party effects for exact matchNames |
 
 ## 👨‍💻 For Developers
 
