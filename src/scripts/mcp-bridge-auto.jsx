@@ -141,60 +141,220 @@ function createShapeLayer(args) {
     }
 }
 
-// --- createCamera ---
+// --- createCamera: create a 3D camera (1-node or 2-node), optional 3D Null Rig, DOF, and camera/rig keyframes ---
 function createCamera(args) {
     try {
-        var compName = args.compName || "";
+        args = args || {};
+        var comp = resolveComposition(args);
         var name = args.name || "Camera";
-        var zoom = args.zoom || 1777.78; // Default ~50mm equivalent
-        var position = args.position; // Optional [x, y, z]
-        var pointOfInterest = args.pointOfInterest; // Optional [x, y, z]
-        var oneNode = args.oneNode || false; // If true, create a one-node camera (no point of interest)
+        var oneNode = !!args.oneNode;
+        var useNullController = !!args.useNullController;
 
-        var comp = null;
-        for (var i = 1; i <= app.project.numItems; i++) {
-            var item = app.project.item(i);
-            if (item instanceof CompItem && item.name === compName) { comp = item; break; }
+        // Compute zoom (supports explicit zoom in px OR focalLengthMm on 36mm full-frame sensor)
+        var zoom;
+        if (args.zoom !== undefined && args.zoom !== null) {
+            zoom = parseFloat(args.zoom);
+        } else if (args.focalLengthMm !== undefined && args.focalLengthMm !== null) {
+            zoom = (comp.width / 36.0) * parseFloat(args.focalLengthMm);
+        } else {
+            zoom = comp.width * (1777.78 / 1920.0); // ~33.3mm / 1777.78px @ 1920w
         }
-        if (!comp) {
-            if (app.project.activeItem instanceof CompItem) { comp = app.project.activeItem; }
-            else { throw new Error("No composition found with name '" + compName + "' and no active composition"); }
+
+        // Optional: enable 3D switch on specified or all visual layers before creating camera
+        var enabled3DLayers = [];
+        if (args.enable3DForLayers) {
+            if (args.enable3DForLayers === "allVisual") {
+                for (var li = 1; li <= comp.numLayers; li++) {
+                    var lyr = comp.layer(li);
+                    if (!(lyr instanceof CameraLayer) && !(lyr instanceof LightLayer) && lyr.hasVideo && !lyr.adjustmentLayer) {
+                        if (!lyr.threeDLayer) {
+                            try { lyr.threeDLayer = true; enabled3DLayers.push(lyr.name); } catch (e3d) {}
+                        }
+                    }
+                }
+            } else if (args.enable3DForLayers instanceof Array) {
+                for (var idxI = 0; idxI < args.enable3DForLayers.length; idxI++) {
+                    var ref = args.enable3DForLayers[idxI];
+                    var targetL = (typeof ref === "number")
+                        ? comp.layer(ref)
+                        : resolveLayer(comp, { layerName: String(ref) });
+                    if (targetL && !(targetL instanceof CameraLayer) && !(targetL instanceof LightLayer)) {
+                        targetL.threeDLayer = true;
+                        enabled3DLayers.push(targetL.name);
+                    }
+                }
+            }
         }
 
         var centerPoint = [comp.width / 2, comp.height / 2];
         var cameraLayer = comp.layers.addCamera(name, centerPoint);
-        cameraLayer.property("Camera Options").property("Zoom").setValue(zoom);
+        var camOpts = cameraLayer.property("ADBE Camera Options Group");
+        camOpts.property("ADBE Camera Zoom").setValue(zoom);
 
         if (oneNode) {
             cameraLayer.autoOrient = AutoOrientType.NO_AUTO_ORIENT;
         }
 
-        if (position !== undefined && position !== null) {
-            cameraLayer.property("Position").setValue(position);
+        // Depth of Field options
+        if (args.depthOfField !== undefined && args.depthOfField !== null) {
+            camOpts.property("ADBE Camera Depth of Field").setValue(args.depthOfField ? 1 : 0);
+        }
+        if (args.focusDistance !== undefined && args.focusDistance !== null) {
+            camOpts.property("ADBE Camera Focus Distance").setValue(parseFloat(args.focusDistance));
+        }
+        if (args.aperture !== undefined && args.aperture !== null) {
+            camOpts.property("ADBE Camera Aperture").setValue(parseFloat(args.aperture));
+        }
+        if (args.blurLevel !== undefined && args.blurLevel !== null) {
+            camOpts.property("ADBE Camera Blur Level").setValue(parseFloat(args.blurLevel));
         }
 
-        if (pointOfInterest !== undefined && pointOfInterest !== null && !oneNode) {
-            cameraLayer.property("Point of Interest").setValue(pointOfInterest);
+        var camTr = cameraLayer.property("ADBE Transform Group");
+        var rigNull = null;
+
+        if (useNullController) {
+            rigNull = comp.layers.addNull();
+            rigNull.name = args.rigName || (name + " Controller");
+            rigNull.threeDLayer = true;
+            var rigTr = rigNull.property("ADBE Transform Group");
+            var rigPos = (args.rigPosition && args.rigPosition.length >= 3)
+                ? args.rigPosition
+                : [comp.width / 2, comp.height / 2, 0];
+            rigTr.property("ADBE Position").setValue(rigPos);
+
+            // Position camera at exact 1:1 distance (-zoom) relative to rig center BEFORE parenting
+            camTr.property("ADBE Position").setValue([rigPos[0], rigPos[1], rigPos[2] - zoom]);
+            if (!oneNode) {
+                camTr.property("ADBE Anchor Point").setValue([rigPos[0], rigPos[1], rigPos[2]]);
+            }
+            cameraLayer.parent = rigNull;
+
+            if (args.rigRotation !== undefined && args.rigRotation !== null) {
+                if (args.rigRotation instanceof Array && args.rigRotation.length >= 3) {
+                    rigTr.property("ADBE Rotate X").setValue(parseFloat(args.rigRotation[0]));
+                    rigTr.property("ADBE Rotate Y").setValue(parseFloat(args.rigRotation[1]));
+                    rigTr.property("ADBE Rotate Z").setValue(parseFloat(args.rigRotation[2]));
+                } else {
+                    rigTr.property("ADBE Rotate Z").setValue(parseFloat(args.rigRotation));
+                }
+            }
+        } else {
+            var camPos = (args.position && args.position.length >= 3)
+                ? args.position
+                : [comp.width / 2, comp.height / 2, -zoom];
+            camTr.property("ADBE Position").setValue(camPos);
+
+            if (!oneNode) {
+                var poi = (args.pointOfInterest && args.pointOfInterest.length >= 3)
+                    ? args.pointOfInterest
+                    : [comp.width / 2, comp.height / 2, 0];
+                camTr.property("ADBE Anchor Point").setValue(poi);
+            }
+        }
+
+        if (args.rotation !== undefined && args.rotation !== null) {
+            if (args.rotation instanceof Array && args.rotation.length >= 3) {
+                camTr.property("ADBE Rotate X").setValue(parseFloat(args.rotation[0]));
+                camTr.property("ADBE Rotate Y").setValue(parseFloat(args.rotation[1]));
+                camTr.property("ADBE Rotate Z").setValue(parseFloat(args.rotation[2]));
+            } else {
+                camTr.property("ADBE Rotate Z").setValue(parseFloat(args.rotation));
+            }
+        }
+
+        // Timing options
+        function applyLayerTiming(lyr) {
+            if (args.startTime !== undefined && args.startTime !== null) lyr.startTime = parseFloat(args.startTime);
+            if (args.inPoint !== undefined && args.inPoint !== null) lyr.inPoint = parseFloat(args.inPoint);
+            if (args.outPoint !== undefined && args.outPoint !== null) lyr.outPoint = parseFloat(args.outPoint);
+            else if (args.duration !== undefined && args.duration !== null && parseFloat(args.duration) > 0) {
+                lyr.outPoint = lyr.inPoint + parseFloat(args.duration);
+            }
+        }
+        applyLayerTiming(cameraLayer);
+        if (rigNull) applyLayerTiming(rigNull);
+
+        // Helper: apply keyed animation object { position?, pointOfInterest?, rotationX?, rotationY?, rotationZ?, zoom? }
+        function applyAnimKeyframes(targetLayer, kfSpec, easeInf) {
+            if (!kfSpec) return;
+            var tr = targetLayer.property("ADBE Transform Group");
+            var propMap = {
+                position: tr.property("ADBE Position"),
+                pointOfInterest: (!oneNode && targetLayer instanceof CameraLayer) ? tr.property("ADBE Anchor Point") : null,
+                rotationX: tr.property("ADBE Rotate X"),
+                rotationY: tr.property("ADBE Rotate Y"),
+                rotationZ: tr.property("ADBE Rotate Z"),
+                zoom: (targetLayer instanceof CameraLayer) ? targetLayer.property("ADBE Camera Options Group").property("ADBE Camera Zoom") : null
+            };
+            var inInf = (easeInf && easeInf.length >= 2) ? clampInfluence(easeInf[0]) : 65;
+            var outInf = (easeInf && easeInf.length >= 2) ? clampInfluence(easeInf[1]) : 45;
+
+            for (var key in propMap) {
+                if (!propMap.hasOwnProperty(key)) continue;
+                var prop = propMap[key];
+                var pairs = kfSpec[key];
+                if (!prop || !pairs || !(pairs instanceof Array) || pairs.length === 0) continue;
+                for (var k = 0; k < pairs.length; k++) {
+                    var pair = pairs[k];
+                    var tVal = (pair instanceof Array) ? parseFloat(pair[0]) : parseFloat(pair.timeInSeconds);
+                    var vVal = (pair instanceof Array) ? pair[1] : pair.value;
+                    prop.setValueAtTime(tVal, vVal);
+                }
+                if (easeInf !== false) {
+                    var spatial = isSpatialProperty(prop);
+                    for (var ki = 1; ki <= prop.numKeys; ki++) {
+                        var kv = prop.keyValue(ki);
+                        var dims = spatial ? 1 : ((kv instanceof Array) ? kv.length : 1);
+                        var eIn = [], eOut = [];
+                        for (var d = 0; d < dims; d++) {
+                            eIn.push(new KeyframeEase(0, inInf));
+                            eOut.push(new KeyframeEase(0, outInf));
+                        }
+                        prop.setTemporalEaseAtKey(ki, eIn, eOut);
+                    }
+                }
+            }
+        }
+
+        if (args.cameraKeyframes) {
+            applyAnimKeyframes(cameraLayer, args.cameraKeyframes, args.easeInfluence);
+        }
+        if (rigNull && args.rigKeyframes) {
+            applyAnimKeyframes(rigNull, args.rigKeyframes, args.easeInfluence);
         }
 
         var result = {
             name: cameraLayer.name,
             index: cameraLayer.index,
-            zoom: cameraLayer.property("Camera Options").property("Zoom").value,
-            position: cameraLayer.property("Position").value,
-            oneNode: oneNode
+            zoom: camOpts.property("ADBE Camera Zoom").value,
+            position: camTr.property("ADBE Position").value,
+            oneNode: oneNode,
+            depthOfField: !!camOpts.property("ADBE Camera Depth of Field").value
         };
         if (!oneNode) {
-            result.pointOfInterest = cameraLayer.property("Point of Interest").value;
+            result.pointOfInterest = camTr.property("ADBE Anchor Point").value;
         }
 
-        return JSON.stringify({
+        var response = {
             status: "success",
-            message: "Camera created successfully",
+            message: useNullController ? "3D Camera and Null Controller rig created successfully" : "Camera created successfully",
+            composition: comp.name,
             layer: result
-        }, null, 2);
+        };
+        if (rigNull) {
+            response.rigController = {
+                name: rigNull.name,
+                index: rigNull.index,
+                position: rigNull.property("ADBE Transform Group").property("ADBE Position").value
+            };
+        }
+        if (enabled3DLayers.length > 0) {
+            response.enabled3DLayers = enabled3DLayers;
+        }
+
+        return JSON.stringify(response, null, 2);
     } catch (error) {
-        return JSON.stringify({ status: "error", message: error.toString() }, null, 2);
+        return JSON.stringify({ status: "error", message: error.toString() + (error.line ? " (line " + error.line + ")" : "") }, null, 2);
     }
 }
 
@@ -3005,6 +3165,11 @@ function setLayerHierarchy(args) {
             var lTr = layer.property("ADBE Transform Group");
             if (args.resetLocalTransform) {
                 lTr.property("ADBE Position").setValue(layer.threeDLayer ? [0, 0, 0] : [0, 0]);
+                if (layer.threeDLayer) {
+                    lTr.property("ADBE Orientation").setValue([0, 0, 0]);
+                    lTr.property("ADBE Rotate X").setValue(0);
+                    lTr.property("ADBE Rotate Y").setValue(0);
+                }
                 lTr.property("ADBE Rotate Z").setValue(0);
                 lTr.property("ADBE Scale").setValue(layer.threeDLayer ? [100, 100, 100] : [100, 100]);
                 changed.push("resetLocalTransform");

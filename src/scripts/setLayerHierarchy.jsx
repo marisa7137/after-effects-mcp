@@ -45,6 +45,11 @@ function setLayerHierarchy(args) {
             var lTr = layer.property("ADBE Transform Group");
             if (args.resetLocalTransform) {
                 lTr.property("ADBE Position").setValue(layer.threeDLayer ? [0, 0, 0] : [0, 0]);
+                if (layer.threeDLayer) {
+                    lTr.property("ADBE Orientation").setValue([0, 0, 0]);
+                    lTr.property("ADBE Rotate X").setValue(0);
+                    lTr.property("ADBE Rotate Y").setValue(0);
+                }
                 lTr.property("ADBE Rotate Z").setValue(0);
                 lTr.property("ADBE Scale").setValue(layer.threeDLayer ? [100, 100, 100] : [100, 100]);
                 changed.push("resetLocalTransform");

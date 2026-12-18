@@ -231,6 +231,7 @@ You can animate layers with:
 | `manage-project-items`      | Create folders, move/rename/delete Project items, open comps in Viewer, and configure comp settings |
 | `set-text-style`            | Style TextLayer typography (tracking, leading, stroke, justification) and animate Source Text keyframes |
 | `list-installed-effects`    | Inspect AE version/locale and search installed built-in & third-party effects for exact matchNames |
+| `create-camera`             | Create a 3D Camera (1-node/2-node) with optional 3D Null rig, DOF, auto-3D layers, and eased keyframes |
 
 ## 👨‍💻 For Developers
 

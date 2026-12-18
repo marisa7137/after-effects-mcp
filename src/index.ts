@@ -395,6 +395,7 @@ Available scripts:
 - setTextStyle: Style TextLayer typography (tracking, leading, stroke, justification) and animate Source Text keyframes
 - listInstalledEffects: Inspect AE version/locale and query installed built-in & third-party effects (matchName + displayName)
 - captureFramesBatch: Batch render multiple PNG frames of a composition at explicit timestamps or a target FPS (with optional maxWidth scaling)
+- createCamera: Create a 3D camera (1-node or 2-node) with optional 3D Null Controller rig, DOF, batch 3D layer enablement, and eased camera/rig keyframes
 
 Effect Templates:
 - gaussian-blur: Simple Gaussian blur effect
@@ -1711,6 +1712,67 @@ server.tool(
       return await runBridgeCommand("captureFramesBatch", scriptArgs, timeoutMs);
     } catch (error) {
       return { content: [{ type: "text", text: `Error capturing batch frames: ${String(error)}` }], isError: true };
+    }
+  }
+);
+
+// Reusable camera keyframe animation schema
+const CameraKeyframesSchema = z.object({
+  position: z.array(z.union([
+    z.tuple([z.number(), z.array(z.number()).min(3).max(3)]),
+    z.object({ timeInSeconds: z.number(), value: z.array(z.number()).min(3).max(3) })
+  ])).optional().describe("3D Position keyframes: [[timeSec, [x, y, z]], ...]"),
+  pointOfInterest: z.array(z.union([
+    z.tuple([z.number(), z.array(z.number()).min(3).max(3)]),
+    z.object({ timeInSeconds: z.number(), value: z.array(z.number()).min(3).max(3) })
+  ])).optional().describe("Point of Interest keyframes (2-node camera): [[timeSec, [x, y, z]], ...]"),
+  rotationX: z.array(z.union([z.tuple([z.number(), z.number()]), z.object({ timeInSeconds: z.number(), value: z.number() })])).optional(),
+  rotationY: z.array(z.union([z.tuple([z.number(), z.number()]), z.object({ timeInSeconds: z.number(), value: z.number() })])).optional(),
+  rotationZ: z.array(z.union([z.tuple([z.number(), z.number()]), z.object({ timeInSeconds: z.number(), value: z.number() })])).optional(),
+  zoom: z.array(z.union([z.tuple([z.number(), z.number()]), z.object({ timeInSeconds: z.number(), value: z.number() })])).optional()
+});
+
+// Tool: create-camera (3D camera + optional 3D Null Controller rig + DOF + eased camera/rig animation)
+server.tool(
+  "create-camera",
+  "Create a 3D Camera (1-node or 2-node) in After Effects, optionally paired with a 3D Null Controller rig for smooth dolly/pan/orbit/roll cinematography, Depth of Field settings, automatic 3D layer enablement, and eased camera/rig keyframes.",
+  {
+    compIndex: z.number().int().positive().optional().describe("1-based composition index. Defaults to active comp."),
+    compName: z.string().optional().describe("Composition name. Defaults to active comp."),
+    name: z.string().optional().describe("Camera layer name (default: 'Camera')."),
+    oneNode: z.boolean().optional().describe("If true, creates a 1-node camera (no Point of Interest auto-orient)."),
+    zoom: z.number().positive().optional().describe("Camera Zoom in pixels (default ~1777.78 for 1920w)."),
+    focalLengthMm: z.number().positive().optional().describe("Alternative to zoom: 35mm-equivalent focal length in mm (e.g. 35, 50)."),
+    position: z.array(z.number()).min(3).max(3).optional().describe("Initial camera [x, y, z] position (when not using Null rig)."),
+    pointOfInterest: z.array(z.number()).min(3).max(3).optional().describe("Initial Point of Interest [x, y, z] (2-node camera)."),
+    rotation: z.union([z.number(), z.array(z.number()).min(3).max(3)]).optional().describe("Camera rotation: Z-angle number or [rx, ry, rz]."),
+    useNullController: z.boolean().optional().describe("If true, creates a 3D Null Controller at scene center and parents the camera at -zoom so moving/rotating the Null cleanly drives pan/dolly/orbit/roll."),
+    rigName: z.string().optional().describe("Optional name for the 3D Null Controller."),
+    rigPosition: z.array(z.number()).min(3).max(3).optional().describe("Initial 3D position [x, y, z] of the Null Controller (default comp center at Z=0)."),
+    rigRotation: z.union([z.number(), z.array(z.number()).min(3).max(3)]).optional().describe("Initial rotation of the Null Controller (Z-angle or [rx, ry, rz])."),
+    depthOfField: z.boolean().optional().describe("Enable Depth of Field on the camera."),
+    focusDistance: z.number().positive().optional().describe("Camera focus distance in pixels."),
+    aperture: z.number().min(0).optional().describe("Camera aperture in pixels."),
+    blurLevel: z.number().min(0).max(1000).optional().describe("Camera blur level percentage."),
+    enable3DForLayers: z.union([
+      z.literal("allVisual"),
+      z.array(z.union([z.number().int().positive(), z.string()]))
+    ]).optional().describe("Automatically enable 3D Layer switch on 'allVisual' layers or a list of layer indices/names."),
+    cameraKeyframes: CameraKeyframesSchema.optional().describe("Optional keyframes applied directly to the camera layer."),
+    rigKeyframes: CameraKeyframesSchema.optional().describe("Optional keyframes applied to the 3D Null Controller (when useNullController=true)."),
+    easeInfluence: z.union([z.literal(false), z.tuple([z.number().min(0.1).max(100), z.number().min(0.1).max(100)])]).optional().describe("Temporal ease [inInfluence, outInfluence] for camera/rig keyframes (default [65, 45]; pass false for linear)."),
+    startTime: z.number().optional(),
+    inPoint: z.number().optional(),
+    outPoint: z.number().optional(),
+    duration: z.number().positive().optional(),
+    timeoutMs: z.number().int().positive().optional()
+  },
+  async (params) => {
+    try {
+      const { timeoutMs = 15000, ...scriptArgs } = params;
+      return await runBridgeCommand("createCamera", scriptArgs, timeoutMs);
+    } catch (error) {
+      return { content: [{ type: "text", text: `Error creating camera: ${String(error)}` }], isError: true };
     }
   }
 );
